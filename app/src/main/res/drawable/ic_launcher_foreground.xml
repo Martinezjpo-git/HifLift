@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sun rising over a horizon: "lifting" HIF highlights into HDR -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFC857"
+        android:pathData="M54,36a18,18 0,1 1,-18 18a18,18 0,0 1,18 -18z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M30,62h48v4h-48z" />
+    <path
+        android:fillColor="#B3FFFFFF"
+        android:pathData="M36,70h36v3h-36z" />
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M42,76h24v2h-24z" />
+</vector>
