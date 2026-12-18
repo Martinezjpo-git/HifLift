@@ -12,7 +12,10 @@ Sony's `.HIF` files use **10-bit HEVC 4:2:2**, which mobile hardware decoders re
 - **Batch background conversion** powered by WorkManager with a foreground progress notification that survives screen-off.
 - **New-file banner** when you open the app and new unconverted `.HIF` photos are found on your card.
 - **Flexible destinations**: save to Phone Gallery (`Pictures/HifLift/{date}`) or back to a chosen folder on your SD card, with pre-flight free-space checks, skip-already-converted tracking, and optional paired `.ARW` copy.
+- **Fast hardware-accelerated encoding** on Snapdragon/Android devices (`c2.qti.hevc.encoder.cq`) with 2-way batch pipelining (~4–5s per 33 MP Sony A7CII photo), plus an opt-in **10-bit HEIC (archival)** toggle in Settings.
 - **Instant Share**: share converted photos directly to WhatsApp, Instagram, or any other app.
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Requirements
 - Android 14+ (API 34+); Ultra HDR HEIC playback supported on Android 16+ / One UI 8+.
