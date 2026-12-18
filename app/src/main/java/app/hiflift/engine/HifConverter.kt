@@ -47,7 +47,7 @@ enum class OutputFormat(
 
 data class ConvertOptions(
     val format: OutputFormat = OutputFormat.ULTRA_HDR_HEIC,
-    val quality: Int = 90,
+    val quality: Int = 95,
     val sdrStyle: SdrStyle = SdrStyle.NATURAL,
     val preserveMetadata: Boolean = true,
 )
@@ -199,7 +199,7 @@ object HifConverter {
         }
     }
 
-    /** Full-resolution conversion preserving EXIF, HDR gain map, and capture time. */
+    /** Full-resolution conversion preserving EXIF, 10-bit depth, HDR gain map, and capture time. */
     suspend fun convert(
         bytes: ByteArray,
         options: ConvertOptions,
@@ -209,8 +209,50 @@ object HifConverter {
         val exifObj = heif.exifTiff()?.let { Exif(it) }
         val irot = heif.irot()
         val orientation = if (irot != null && irot != 0) 1 else (exifObj?.orientation ?: 1)
+        val sourceIsHdr = nclx?.isHlg == true || nclx?.isPq == true
 
-        val decoded = decodeSafe(bytes, 0, 0)
+        // Fast path for 10-bit SDR HIF -> true 10-bit 4:2:0 HEIC via hardware encoder (no 8-bit quantization!)
+        if (!sourceIsHdr && options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable()) {
+            val decoded10 = decodeSafe(bytes, 0, 0, prefer10Bit = true)
+            val oriented = try {
+                rotateBitmapIfNeeded(decoded10, orientation)
+            } catch (t: Throwable) {
+                decoded10.recycle()
+                throw t
+            }
+            try {
+                val patchedExif = if (options.preserveMetadata) {
+                    exifObj?.patched(
+                        newOrientation = 1,
+                        width = oriented.width,
+                        height = oriented.height,
+                    )
+                } else null
+                val encoded = runCatching {
+                    HardwareHeicEncoder.encode10BitHeic(
+                        bitmap = oriented,
+                        exifTiff = patchedExif,
+                        quality = options.quality,
+                    )
+                }.getOrElse {
+                    encodeBitmap(oriented, patchedExif, options)
+                }
+                return@withContext ConversionOutput(
+                    bytes = encoded,
+                    extension = options.format.extension,
+                    mimeType = options.format.mimeType,
+                    width = oriented.width,
+                    height = oriented.height,
+                    isHdr = false,
+                    headroom = 1f,
+                    captureTimeMillis = exifObj?.captureTimeMillis,
+                )
+            } finally {
+                oriented.recycle()
+            }
+        }
+
+        val decoded = decodeSafe(bytes, 0, 0, prefer10Bit = false)
         val rendered = try {
             HdrRenderer.render(
                 src = decoded,
@@ -232,7 +274,15 @@ object HifConverter {
                 )
             } else null
 
-            val encoded = encodeBitmap(rendered.base, patchedExif, options)
+            val encoded = if (!rendered.isHdr && options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable()) {
+                runCatching {
+                    HardwareHeicEncoder.encode10BitHeic(rendered.base, patchedExif, options.quality)
+                }.getOrElse {
+                    encodeBitmap(rendered.base, patchedExif, options)
+                }
+            } else {
+                encodeBitmap(rendered.base, patchedExif, options)
+            }
             ConversionOutput(
                 bytes = encoded,
                 extension = options.format.extension,
@@ -248,13 +298,21 @@ object HifConverter {
         }
     }
 
-    private fun decodeSafe(bytes: ByteArray, w: Int, h: Int): Bitmap {
+    private fun decodeSafe(bytes: ByteArray, w: Int, h: Int, prefer10Bit: Boolean = false): Bitmap {
         val patched = HeifFile.normalizeMatrixForDecoder(bytes)
-        val configs = listOf(
-            PreferredColorConfig.RGBA_F16,
-            PreferredColorConfig.RGBA_1010102,
-            PreferredColorConfig.DEFAULT,
-        )
+        val configs = if (prefer10Bit) {
+            listOf(
+                PreferredColorConfig.RGBA_1010102,
+                PreferredColorConfig.RGBA_F16,
+                PreferredColorConfig.DEFAULT,
+            )
+        } else {
+            listOf(
+                PreferredColorConfig.RGBA_F16,
+                PreferredColorConfig.RGBA_1010102,
+                PreferredColorConfig.DEFAULT,
+            )
+        }
         var lastError: Throwable? = null
         for (cfg in configs) {
             try {

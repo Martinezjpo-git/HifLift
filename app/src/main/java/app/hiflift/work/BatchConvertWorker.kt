@@ -27,6 +27,14 @@ import app.hiflift.data.PhotoItem
 import app.hiflift.data.SettingsStore
 import app.hiflift.data.SourceScanner
 import app.hiflift.engine.HifConverter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.util.UUID
 
@@ -69,47 +77,67 @@ class BatchConvertWorker(
         var converted = 0
         var skipped = 0
         var failed = 0
+        var finished = 0
         val outputUris = ArrayList<String>()
         var lastError: String? = null
+        val lock = Mutex()
+        // Pipeline 2 concurrent conversions so SD read/CPU decode overlaps with HW HEVC encode.
+        val gate = Semaphore(2)
 
-        for ((index, item) in items.withIndex()) {
-            if (isStopped) break
+        coroutineScope {
+            items.mapIndexed { index, item ->
+                async(Dispatchers.Default) {
+                    gate.withPermit {
+                        if (isStopped) return@withPermit
 
-            val alreadyDone = settings.skipAlreadyConverted && item.stableKey in settings.convertedKeys
-            if (alreadyDone) {
-                skipped++
-                reportProgress(index + 1, items.size, converted, skipped, failed, "Skipped ${item.name}")
-                continue
-            }
+                        val alreadyDone = settings.skipAlreadyConverted && item.stableKey in settings.convertedKeys
+                        if (alreadyDone) {
+                            lock.withLock {
+                                skipped++
+                                finished++
+                                reportProgress(finished, items.size, converted, skipped, failed, "Skipped ${item.name}")
+                            }
+                            return@withPermit
+                        }
 
-            reportProgress(index, items.size, converted, skipped, failed, "Converting ${item.name}…")
-            setForeground(createForegroundInfo(index, items.size, "${index + 1}/${items.size}: ${item.name}"))
+                        lock.withLock {
+                            setForeground(createForegroundInfo(finished, items.size, "${finished + 1}/${items.size}: ${item.name}"))
+                        }
 
-            try {
-                val bytes = SourceScanner.readAllBytes(applicationContext, item.uri)
-                val out = HifConverter.convert(bytes, convertOptions)
-                val saved = OutputWriter.save(
-                    context = applicationContext,
-                    output = out,
-                    originalItem = item,
-                    sequenceIndex = index + 1,
-                    settings = settings,
-                )
-                OutputWriter.copyPairedArwIfNeeded(
-                    context = applicationContext,
-                    originalItem = item,
-                    captureTimeMillis = out.captureTimeMillis ?: item.effectiveTimeMillis,
-                    settings = settings,
-                )
-                store.markConverted(item.stableKey)
-                outputUris += saved.outputUri.toString()
-                converted++
-            } catch (t: Throwable) {
-                failed++
-                lastError = "${item.name}: ${t.message ?: t.javaClass.simpleName}"
-            }
-
-            reportProgress(index + 1, items.size, converted, skipped, failed, item.name)
+                        try {
+                            val bytes = SourceScanner.readAllBytes(applicationContext, item.uri)
+                            val out = HifConverter.convert(bytes, convertOptions)
+                            val saved = OutputWriter.save(
+                                context = applicationContext,
+                                output = out,
+                                originalItem = item,
+                                sequenceIndex = index + 1,
+                                settings = settings,
+                            )
+                            OutputWriter.copyPairedArwIfNeeded(
+                                context = applicationContext,
+                                originalItem = item,
+                                captureTimeMillis = out.captureTimeMillis ?: item.effectiveTimeMillis,
+                                settings = settings,
+                            )
+                            store.markConverted(item.stableKey)
+                            lock.withLock {
+                                outputUris += saved.outputUri.toString()
+                                converted++
+                                finished++
+                                reportProgress(finished, items.size, converted, skipped, failed, item.name)
+                            }
+                        } catch (t: Throwable) {
+                            lock.withLock {
+                                failed++
+                                finished++
+                                lastError = "${item.name}: ${t.message ?: t.javaClass.simpleName}"
+                                reportProgress(finished, items.size, converted, skipped, failed, item.name)
+                            }
+                        }
+                    }
+                }
+            }.awaitAll()
         }
 
         // Persist output URIs so the UI can share or open them after the worker finishes.

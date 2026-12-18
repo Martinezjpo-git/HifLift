@@ -23,7 +23,7 @@ enum class DestinationMode(val label: String, val description: String) {
 
 data class AppSettings(
     val outputFormat: OutputFormat = OutputFormat.ULTRA_HDR_HEIC,
-    val quality: Int = 90,
+    val quality: Int = 95,
     val sdrStyle: SdrStyle = SdrStyle.NATURAL,
     val destinationMode: DestinationMode = DestinationMode.PHONE_GALLERY,
     val phoneSubfolder: String = "HifLift/{date}",
@@ -65,7 +65,7 @@ class SettingsStore(private val context: Context) {
         AppSettings(
             outputFormat = p[Keys.FORMAT]?.let { runCatching { OutputFormat.valueOf(it) }.getOrNull() }
                 ?: OutputFormat.ULTRA_HDR_HEIC,
-            quality = p[Keys.QUALITY] ?: 90,
+            quality = p[Keys.QUALITY] ?: 95,
             sdrStyle = p[Keys.SDR_STYLE]?.let { runCatching { SdrStyle.valueOf(it) }.getOrNull() }
                 ?: SdrStyle.NATURAL,
             destinationMode = p[Keys.DEST_MODE]?.let { runCatching { DestinationMode.valueOf(it) }.getOrNull() }
@@ -89,7 +89,7 @@ class SettingsStore(private val context: Context) {
             val cur = AppSettings(
                 outputFormat = p[Keys.FORMAT]?.let { runCatching { OutputFormat.valueOf(it) }.getOrNull() }
                     ?: OutputFormat.ULTRA_HDR_HEIC,
-                quality = p[Keys.QUALITY] ?: 90,
+                quality = p[Keys.QUALITY] ?: 95,
                 sdrStyle = p[Keys.SDR_STYLE]?.let { runCatching { SdrStyle.valueOf(it) }.getOrNull() }
                     ?: SdrStyle.NATURAL,
                 destinationMode = p[Keys.DEST_MODE]?.let { runCatching { DestinationMode.valueOf(it) }.getOrNull() }

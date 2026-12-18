@@ -150,20 +150,28 @@ class HifConversionInstrumentedTest {
         val f = java.io.File(ctx.externalCacheDir, "sample.heif")
         assumeTrue("No sample.heif staged at ${f.absolutePath}", f.exists())
         val bytes = f.readBytes()
-        val heif = app.hiflift.engine.HeifFile.open(app.hiflift.engine.ArraySource(bytes))
-        val info = HifConverter.inspect(app.hiflift.engine.ArraySource(bytes))
-        android.util.Log.i("HifDiag", "Inspect: $info, nclx=${heif.nclx()}, irot=${heif.irot()}, primary=${heif.primaryId}, items=${heif.items.values.map { "${it.id}:${it.type}" }}")
-        val patched = app.hiflift.engine.HeifFile.normalizeMatrixForDecoder(bytes)
-        val coder = Coder()
-        try {
-            val bmp = coder.decode(patched, com.radzivon.bartoshyk.avif.coder.PreferredColorConfig.RGBA_F16)
-            android.util.Log.i("HifDiag", "DECODE OK! ${bmp.width}x${bmp.height} ${bmp.config} ${bmp.colorSpace}")
-            bmp.recycle()
-            val conv = HifConverter.convert(bytes, ConvertOptions(OutputFormat.ULTRA_HDR_HEIC, 90, SdrStyle.NATURAL))
-            android.util.Log.i("HifDiag", "CONVERT OK! ${conv.width}x${conv.height} bytes=${conv.bytes.size} isHdr=${conv.isHdr}")
-        } catch (t: Throwable) {
-            android.util.Log.e("HifDiag", "DECODE FAILED: ${t.javaClass.name}: ${t.message}", t)
-            throw t
+        val t0 = System.currentTimeMillis()
+        val conv = HifConverter.convert(bytes, ConvertOptions(OutputFormat.ULTRA_HDR_HEIC, 95, SdrStyle.NATURAL))
+        val dt = System.currentTimeMillis() - t0
+        android.util.Log.i(
+            "HifDiag",
+            "HW10 CONVERT OK in ${dt}ms! ${conv.width}x${conv.height} bytes=${conv.bytes.size} hwAvail=${app.hiflift.engine.HardwareHeicEncoder.isAvailable()}"
+        )
+
+        // Verify Android's native ImageDecoder (Samsung Gallery's decoder!) opens our 10-bit HEIC cleanly
+        val outFile = java.io.File(ctx.externalCacheDir, "out_test.heic")
+        outFile.writeBytes(conv.bytes)
+        val src = android.graphics.ImageDecoder.createSource(outFile)
+        val decodedNative = android.graphics.ImageDecoder.decodeBitmap(src) { dec, _, _ ->
+            dec.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
         }
+        android.util.Log.i(
+            "HifDiag",
+            "NATIVE ImageDecoder OK! ${decodedNative.width}x${decodedNative.height} config=${decodedNative.config} cs=${decodedNative.colorSpace}"
+        )
+        assertEquals(7008, decodedNative.width)
+        assertEquals(4672, decodedNative.height)
+        decodedNative.recycle()
+        outFile.delete()
     }
 }
