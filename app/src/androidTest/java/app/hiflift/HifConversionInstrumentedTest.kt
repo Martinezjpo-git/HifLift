@@ -150,37 +150,49 @@ class HifConversionInstrumentedTest {
         val f = java.io.File(ctx.externalCacheDir, "sample.heif")
         assumeTrue("No sample.heif staged at ${f.absolutePath}", f.exists())
         val bytes = f.readBytes()
-        val t0 = System.currentTimeMillis()
-        val conv = HifConverter.convert(bytes, ConvertOptions(OutputFormat.ULTRA_HDR_HEIC, 95, SdrStyle.NATURAL))
-        val dt = System.currentTimeMillis() - t0
-        android.util.Log.i(
-            "HifDiag",
-            "HW10 CONVERT OK in ${dt}ms! ${conv.width}x${conv.height} bytes=${conv.bytes.size} hwAvail=${app.hiflift.engine.HardwareHeicEncoder.isAvailable()}"
-        )
 
-        // Verify Android's native ImageDecoder (Samsung Gallery's decoder!) opens our 10-bit HEIC cleanly
-        val outFile = java.io.File(ctx.externalCacheDir, "out_test.heic")
-        outFile.writeBytes(conv.bytes)
+        // 1) Benchmark fast Natural SDR 8-bit HW HEIC
+        val tSdr0 = System.currentTimeMillis()
+        val sdr = HifConverter.convert(
+            bytes,
+            ConvertOptions(OutputFormat.ULTRA_HDR_HEIC, 95, SdrStyle.NATURAL, hdrBoost = false),
+        )
+        val dtSdr = System.currentTimeMillis() - tSdr0
+        android.util.Log.i("HifDiag", "FAST SDR HW HEIC: ${dtSdr}ms, ${sdr.width}x${sdr.height}, bytes=${sdr.bytes.size}")
+
+        // 2) Benchmark Hardware Ultra HDR HEIC (Punchy + HDR Boost Gainmap!)
+        val tHdr0 = System.currentTimeMillis()
+        val hdr = HifConverter.convert(
+            bytes,
+            ConvertOptions(OutputFormat.ULTRA_HDR_HEIC, 95, SdrStyle.PUNCHY, hdrBoost = true),
+        )
+        val dtHdr = System.currentTimeMillis() - tHdr0
+        android.util.Log.i("HifDiag", "HW ULTRA HDR HEIC: ${dtHdr}ms, ${hdr.width}x${hdr.height}, bytes=${hdr.bytes.size}, isHdr=${hdr.isHdr}, headroom=${hdr.headroom}")
+
+        // Verify Android's native ImageDecoder opens our HW Ultra HDR HEIC with its Gainmap!
+        val outFile = java.io.File(ctx.externalCacheDir, "out_hdr_test.heic")
+        outFile.writeBytes(hdr.bytes)
         val src = android.graphics.ImageDecoder.createSource(outFile)
         val decodedNative = android.graphics.ImageDecoder.decodeBitmap(src) { dec, _, _ ->
             dec.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
         }
         android.util.Log.i(
             "HifDiag",
-            "NATIVE ImageDecoder OK! ${decodedNative.width}x${decodedNative.height} config=${decodedNative.config} cs=${decodedNative.colorSpace}"
+            "NATIVE ImageDecoder: ${decodedNative.width}x${decodedNative.height} config=${decodedNative.config} hasGainmap=${decodedNative.hasGainmap()} cs=${decodedNative.colorSpace}"
         )
         assertEquals(7008, decodedNative.width)
         assertEquals(4672, decodedNative.height)
+        assertTrue("Expected native ImageDecoder to detect Ultra HDR Gainmap!", decodedNative.hasGainmap())
         decodedNative.recycle()
 
-        // Also test BitmapRegionDecoder (zoom-in tile decoding)
+        // Also verify BitmapRegionDecoder (zoom-in tile decoding)
         val regionDecoder = android.graphics.BitmapRegionDecoder.newInstance(outFile.absolutePath)
         val region = regionDecoder.decodeRegion(android.graphics.Rect(1000, 1000, 2024, 2024), null)
         assertNotNull("Region decode returned null", region)
         val centerPixel = region.getPixel(512, 512)
         android.util.Log.i(
             "HifDiag",
-            "BitmapRegionDecoder OK! ${region.width}x${region.height} config=${region.config} centerPixel=0x${Integer.toHexString(centerPixel)}"
+            "BitmapRegionDecoder OK! ${region.width}x${region.height} centerPixel=0x${Integer.toHexString(centerPixel)}"
         )
         assertTrue("Zoomed region should not be all-black", (centerPixel and 0x00FFFFFF) != 0)
         region.recycle()

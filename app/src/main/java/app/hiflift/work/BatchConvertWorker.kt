@@ -29,13 +29,11 @@ import app.hiflift.data.SettingsStore
 import app.hiflift.data.SourceScanner
 import app.hiflift.engine.HifConverter
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.util.UUID
 
@@ -91,15 +89,19 @@ class BatchConvertWorker(
         val outputUris = ArrayList<String>()
         var lastError: String? = null
         val lock = Mutex()
-        // Pipeline 2 concurrent conversions so SD read/CPU decode overlaps with HW HEVC encode.
-        val gate = Semaphore(2)
+
+        // 3-stage pipeline:
+        // Stage 1 (IO): reads HIF bytes from USB SD card ahead into a bounded channel (max 2 in RAM)
+        // Stage 2 (2 concurrent workers): CPU decode + parallel tone-map + Qualcomm HW HEVC encode + save
+        data class LoadedJob(val index: Int, val item: PhotoItem, val alreadyDone: Boolean, val bytes: ByteArray)
+        val readChannel = Channel<LoadedJob>(capacity = 2)
 
         coroutineScope {
-            items.mapIndexed { index, item ->
-                async(Dispatchers.Default) {
-                    gate.withPermit {
-                        if (isStopped) return@withPermit
-
+            // Stage 1: SD card / storage read-ahead producer
+            val reader = launch(Dispatchers.IO) {
+                try {
+                    for ((index, item) in items.withIndex()) {
+                        if (isStopped) break
                         val alreadyDone = item.stableKey in settings.convertedKeys
                         if (alreadyDone && duplicatePolicy == DuplicatePolicy.SKIP) {
                             lock.withLock {
@@ -107,18 +109,37 @@ class BatchConvertWorker(
                                 finished++
                                 reportProgress(finished, items.size, converted, skipped, failed, "Skipped ${item.name}")
                             }
-                            return@withPermit
+                            continue
                         }
+                        try {
+                            val bytes = SourceScanner.readAllBytes(applicationContext, item.uri)
+                            readChannel.send(LoadedJob(index, item, alreadyDone, bytes))
+                        } catch (t: Throwable) {
+                            lock.withLock {
+                                failed++
+                                finished++
+                                lastError = "${item.name}: ${t.message ?: t.javaClass.simpleName}"
+                                reportProgress(finished, items.size, converted, skipped, failed, item.name)
+                            }
+                        }
+                    }
+                } finally {
+                    readChannel.close()
+                }
+            }
 
+            // Stage 2 & 3: 2 concurrent workers overlapping CPU decode with Qualcomm HW HEVC encode + save
+            val workers = List(2) {
+                launch(Dispatchers.Default) {
+                    for (job in readChannel) {
+                        if (isStopped) break
+                        val item = job.item
                         lock.withLock {
                             setForeground(createForegroundInfo(finished, items.size, "${finished + 1}/${items.size}: ${item.name}"))
                         }
-
                         try {
-                            val bytes = SourceScanner.readAllBytes(applicationContext, item.uri)
-                            val out = HifConverter.convert(bytes, convertOptions)
-                            // If replacing an existing converted file in Gallery/SD, remove the previous one first.
-                            if (alreadyDone && duplicatePolicy == DuplicatePolicy.REPLACE) {
+                            val out = HifConverter.convert(job.bytes, convertOptions)
+                            if (job.alreadyDone && duplicatePolicy == DuplicatePolicy.REPLACE) {
                                 store.getOutputUri(item.stableKey)?.let { oldStr ->
                                     val oldUri = Uri.parse(oldStr)
                                     val deleted = runCatching {
@@ -133,7 +154,7 @@ class BatchConvertWorker(
                                 context = applicationContext,
                                 output = out,
                                 originalItem = item,
-                                sequenceIndex = index + 1,
+                                sequenceIndex = job.index + 1,
                                 settings = settings,
                             )
                             OutputWriter.copyPairedArwIfNeeded(
@@ -159,7 +180,9 @@ class BatchConvertWorker(
                         }
                     }
                 }
-            }.awaitAll()
+            }
+            reader.join()
+            workers.forEach { it.join() }
         }
 
         // Persist output URIs so the UI can share or open them after the worker finishes.

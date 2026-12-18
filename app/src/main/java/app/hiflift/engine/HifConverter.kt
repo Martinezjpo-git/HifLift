@@ -284,9 +284,16 @@ object HifConverter {
                 )
             } else null
 
-            val encoded = if (!rendered.isHdr && options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable(options.tenBitHeic)) {
+            // Use hardware encoder for BOTH SDR HEIC and Ultra HDR HEIC (with Gainmap!) when available.
+            val useTenBit = options.tenBitHeic && !rendered.isHdr
+            val encoded = if (options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable(useTenBit)) {
                 runCatching {
-                    HardwareHeicEncoder.encodeHeic(rendered.base, patchedExif, options.quality, tenBit = options.tenBitHeic)
+                    HardwareHeicEncoder.encodeHeic(
+                        bitmap = rendered.base,
+                        exifTiff = patchedExif,
+                        quality = options.quality,
+                        tenBit = useTenBit,
+                    )
                 }.getOrElse {
                     encodeBitmap(rendered.base, patchedExif, options)
                 }

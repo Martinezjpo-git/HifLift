@@ -2,6 +2,13 @@
 
 All notable changes to **HifLift** are documented in this file.
 
+## [0.3.0] - 2026-12-18
+
+### Added
+- **Hardware-accelerated Ultra HDR HEIC**: Encodes both the full-resolution 8-bit Display-P3 SDR base and the quarter-resolution HDR gain map on Snapdragon hardware (`c2.qti.hevc.encoder.cq`) and writes spec-compliant ISO/IEC 21496-1 (`tmap` + `altr`) + Apple/Samsung `auxC` gainmap metadata—cutting 33 MP Ultra HDR HEIC conversion from ~32 s down to **5.6 s** while verified `hasGainmap = true` by Android's native `ImageDecoder`.
+- **8-core parallel tile prep**: Replaced single-threaded `DirectIntBuffer` loops with bulk `IntArray` copies and parallel multi-core `512×512` tile preparation—cutting 33 MP SDR HEIC conversion from 5.0 s down to **2.08 s** (15× faster than v0.1.0).
+- **3-stage batch pipeline**: Separates USB SD card read-ahead (`Dispatchers.IO`) from 2 concurrent decode/tone-map/hardware-encode workers for sustained high throughput across batches of hundreds of photos.
+
 ## [0.2.2] - 2026-12-18
 
 ### Added
