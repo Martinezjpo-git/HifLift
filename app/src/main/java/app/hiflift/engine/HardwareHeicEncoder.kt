@@ -19,31 +19,39 @@ import kotlin.math.min
 object HardwareHeicEncoder {
     private const val TILE_SIZE = 512
 
-    private data class CodecPick(val name: String, val supportsCq: Boolean)
+    private data class CodecPick(val name: String, val supportsCq: Boolean, val supports10Bit: Boolean)
 
-    private val cachedCodec: CodecPick? by lazy { findBest10BitHevcEncoder() }
+    private val cached10BitCodec: CodecPick? by lazy { findBestHevcEncoder(tenBit = true) }
+    private val cached8BitCodec: CodecPick? by lazy { findBestHevcEncoder(tenBit = false) }
 
-    fun isAvailable(): Boolean = cachedCodec != null
+    fun isAvailable(tenBit: Boolean = false): Boolean =
+        if (tenBit) cached10BitCodec != null else (cached8BitCodec != null || cached10BitCodec != null)
 
-    private fun findBest10BitHevcEncoder(): CodecPick? {
+    private fun findBestHevcEncoder(tenBit: Boolean): CodecPick? {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         var fallback: CodecPick? = null
+        val wantProfile = if (tenBit) {
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+        } else {
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+        }
+        val wantColor = if (tenBit) {
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010
+        } else {
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+        }
         for (info in list.codecInfos) {
             if (!info.isEncoder) continue
             if (!info.isHardwareAccelerated) continue
             if ("video/hevc" !in info.supportedTypes) continue
             val caps = runCatching { info.getCapabilitiesForType("video/hevc") }.getOrNull() ?: continue
-            val hasMain10 = caps.profileLevels.any {
-                it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-            }
-            val hasP010 = caps.colorFormats.any {
-                it == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010
-            }
-            if (!hasMain10 || !hasP010) continue
+            val hasProfile = caps.profileLevels.any { it.profile == wantProfile }
+            val hasColor = caps.colorFormats.any { it == wantColor }
+            if (!hasProfile || !hasColor) continue
             val supportsCq = caps.encoderCapabilities?.isBitrateModeSupported(
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CQ
             ) == true
-            val pick = CodecPick(info.name, supportsCq)
+            val pick = CodecPick(info.name, supportsCq, tenBit)
             if (supportsCq) return pick
             if (fallback == null) fallback = pick
         }
@@ -51,16 +59,19 @@ object HardwareHeicEncoder {
     }
 
     /**
-     * Encodes an [RGBA_1010102] or [ARGB_8888] bitmap into a true 10-bit 4:2:0 HEIC grid file.
-     * Throws if hardware encoding is unavailable or fails (caller should fall back to software).
+     * Encodes a bitmap into a tiled 4:2:0 HEIC file using Qualcomm/device hardware HEVC encoder.
+     * - [tenBit] = false: 8-bit HEVC Main profile (NV12) — 100% compatible with Samsung Gallery zoom-in.
+     * - [tenBit] = true: 10-bit HEVC Main10 profile (P010) — archival 10-bit depth.
      */
-    fun encode10BitHeic(
+    fun encodeHeic(
         bitmap: Bitmap,
         exifTiff: ByteArray?,
         quality: Int,
+        tenBit: Boolean = false,
         nclxOverride: Nclx? = null,
     ): ByteArray {
-        val pick = cachedCodec ?: throw UnsupportedOperationException("No hardware 10-bit HEVC encoder")
+        val pick = (if (tenBit) cached10BitCodec else cached8BitCodec)
+            ?: throw UnsupportedOperationException("No hardware ${if (tenBit) "10-bit" else "8-bit"} HEVC encoder")
         val w = bitmap.width
         val h = bitmap.height
         val cols = (w + TILE_SIZE - 1) / TILE_SIZE
@@ -72,7 +83,7 @@ object HardwareHeicEncoder {
         val pixelBuf = ByteBuffer.allocateDirect(stride * h).order(ByteOrder.nativeOrder())
         bitmap.copyPixelsToBuffer(pixelBuf)
         pixelBuf.rewind()
-        val is10Bit = bitmap.config == Bitmap.Config.RGBA_1010102
+        val is10BitSrc = bitmap.config == Bitmap.Config.RGBA_1010102
         val intPixels = pixelBuf.asIntBuffer()
         val strideInts = stride / 4
 
@@ -87,8 +98,16 @@ object HardwareHeicEncoder {
         val codec = MediaCodec.createByCodecName(pick.name)
         try {
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, TILE_SIZE, TILE_SIZE).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010)
-                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    if (tenBit) MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010
+                    else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+                )
+                setInteger(
+                    MediaFormat.KEY_PROFILE,
+                    if (tenBit) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                    else MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                )
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 0)
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
@@ -96,7 +115,6 @@ object HardwareHeicEncoder {
                     MediaFormat.KEY_COLOR_STANDARD,
                     when (nclx.primaries) {
                         9 -> MediaFormat.COLOR_STANDARD_BT2020
-                        12 -> MediaFormat.COLOR_STANDARD_BT709
                         else -> MediaFormat.COLOR_STANDARD_BT709
                     }
                 )
@@ -130,7 +148,7 @@ object HardwareHeicEncoder {
             var inputDone = false
             var outputDone = false
 
-            // Pre-scaled integer coefficients for fast RGB10 -> YCbCr10 (full range)
+            // Pre-scaled integer coefficients for fast RGB -> YCbCr (full range)
             val cYr = (kr * 65536f).toInt()
             val cYg = (kg * 65536f).toInt()
             val cYb = (kb * 65536f).toInt()
@@ -143,7 +161,8 @@ object HardwareHeicEncoder {
             val cVrg = (-kg * invR * 65536f).toInt()
             val cVrb = (-kb * invR * 65536f).toInt()
 
-            val tileP010 = ShortArray(TILE_SIZE * TILE_SIZE * 3 / 2)
+            val tileP010 = if (tenBit) ShortArray(TILE_SIZE * TILE_SIZE * 3 / 2) else null
+            val tileNv12 = if (!tenBit) ByteArray(TILE_SIZE * TILE_SIZE * 3 / 2) else null
 
             while (!outputDone) {
                 if (!inputDone) {
@@ -158,25 +177,43 @@ object HardwareHeicEncoder {
                             val x0 = col * TILE_SIZE
                             val y0 = row * TILE_SIZE
 
-                            fillP010Tile(
-                                intPixels = intPixels,
-                                strideInts = strideInts,
-                                imgW = w,
-                                imgH = h,
-                                x0 = x0,
-                                y0 = y0,
-                                is10Bit = is10Bit,
-                                cYr = cYr, cYg = cYg, cYb = cYb,
-                                cUbr = cUbr, cUbg = cUbg, cUbb = cUbb,
-                                cVrr = cVrr, cVrg = cVrg, cVrb = cVrb,
-                                out = tileP010,
-                            )
-
                             val inBuf = codec.getInputBuffer(inIdx)!!
                             inBuf.clear()
-                            inBuf.order(ByteOrder.LITTLE_ENDIAN)
-                            inBuf.asShortBuffer().put(tileP010)
-                            val byteLen = tileP010.size * 2
+                            val byteLen: Int
+                            if (tenBit) {
+                                fillP010Tile(
+                                    intPixels = intPixels,
+                                    strideInts = strideInts,
+                                    imgW = w,
+                                    imgH = h,
+                                    x0 = x0,
+                                    y0 = y0,
+                                    is10Bit = is10BitSrc,
+                                    cYr = cYr, cYg = cYg, cYb = cYb,
+                                    cUbr = cUbr, cUbg = cUbg, cUbb = cUbb,
+                                    cVrr = cVrr, cVrg = cVrg, cVrb = cVrb,
+                                    out = tileP010!!,
+                                )
+                                inBuf.order(ByteOrder.LITTLE_ENDIAN)
+                                inBuf.asShortBuffer().put(tileP010)
+                                byteLen = tileP010.size * 2
+                            } else {
+                                fillNv12Tile(
+                                    intPixels = intPixels,
+                                    strideInts = strideInts,
+                                    imgW = w,
+                                    imgH = h,
+                                    x0 = x0,
+                                    y0 = y0,
+                                    is10Bit = is10BitSrc,
+                                    cYr = cYr, cYg = cYg, cYb = cYb,
+                                    cUbr = cUbr, cUbg = cUbg, cUbb = cUbb,
+                                    cVrr = cVrr, cVrg = cVrg, cVrb = cVrb,
+                                    out = tileNv12!!,
+                                )
+                                inBuf.put(tileNv12)
+                                byteLen = tileNv12.size
+                            }
                             codec.queueInputBuffer(inIdx, 0, byteLen, nextTile * 33_333L, 0)
                             nextTile++
                         }
@@ -237,12 +274,85 @@ object HardwareHeicEncoder {
                 pps = pps,
                 tilePayloads = tilePayloads,
                 nclx = nclx,
-                bitDepth = 10,
+                bitDepth = if (tenBit) 10 else 8,
                 exifTiff = exifTiff,
             )
         } finally {
             runCatching { codec.stop() }
             runCatching { codec.release() }
+        }
+    }
+
+    private fun fillNv12Tile(
+        intPixels: java.nio.IntBuffer,
+        strideInts: Int,
+        imgW: Int,
+        imgH: Int,
+        x0: Int,
+        y0: Int,
+        is10Bit: Boolean,
+        cYr: Int, cYg: Int, cYb: Int,
+        cUbr: Int, cUbg: Int, cUbb: Int,
+        cVrr: Int, cVrg: Int, cVrb: Int,
+        out: ByteArray,
+    ) {
+        val uvBase = TILE_SIZE * TILE_SIZE
+        val maxX = imgW - 1
+        val maxY = imgH - 1
+
+        var ty = 0
+        while (ty < TILE_SIZE) {
+            val sy0 = min(y0 + ty, maxY)
+            val sy1 = min(y0 + ty + 1, maxY)
+            val rowOff0 = sy0 * strideInts
+            val rowOff1 = sy1 * strideInts
+            val yOut0 = ty * TILE_SIZE
+            val yOut1 = (ty + 1) * TILE_SIZE
+            val uvRow = uvBase + (ty ushr 1) * TILE_SIZE
+
+            var tx = 0
+            while (tx < TILE_SIZE) {
+                val sx0 = min(x0 + tx, maxX)
+                val sx1 = min(x0 + tx + 1, maxX)
+
+                val p00 = intPixels.get(rowOff0 + sx0)
+                val p01 = intPixels.get(rowOff0 + sx1)
+                val p10 = intPixels.get(rowOff1 + sx0)
+                val p11 = intPixels.get(rowOff1 + sx1)
+
+                var r00: Int; var g00: Int; var b00: Int
+                var r01: Int; var g01: Int; var b01: Int
+                var r10: Int; var g10: Int; var b10: Int
+                var r11: Int; var g11: Int; var b11: Int
+
+                if (is10Bit) {
+                    // Round 10-bit -> 8-bit cleanly
+                    r00 = ((p00 and 0x3FF) + 2) shr 2; g00 = (((p00 ushr 10) and 0x3FF) + 2) shr 2; b00 = (((p00 ushr 20) and 0x3FF) + 2) shr 2
+                    r01 = ((p01 and 0x3FF) + 2) shr 2; g01 = (((p01 ushr 10) and 0x3FF) + 2) shr 2; b01 = (((p01 ushr 20) and 0x3FF) + 2) shr 2
+                    r10 = ((p10 and 0x3FF) + 2) shr 2; g10 = (((p10 ushr 10) and 0x3FF) + 2) shr 2; b10 = (((p10 ushr 20) and 0x3FF) + 2) shr 2
+                    r11 = ((p11 and 0x3FF) + 2) shr 2; g11 = (((p11 ushr 10) and 0x3FF) + 2) shr 2; b11 = (((p11 ushr 20) and 0x3FF) + 2) shr 2
+                } else {
+                    r00 = p00 and 0xFF; g00 = (p00 ushr 8) and 0xFF; b00 = (p00 ushr 16) and 0xFF
+                    r01 = p01 and 0xFF; g01 = (p01 ushr 8) and 0xFF; b01 = (p01 ushr 16) and 0xFF
+                    r10 = p10 and 0xFF; g10 = (p10 ushr 8) and 0xFF; b10 = (p10 ushr 16) and 0xFF
+                    r11 = p11 and 0xFF; g11 = (p11 ushr 8) and 0xFF; b11 = (p11 ushr 16) and 0xFF
+                }
+
+                out[yOut0 + tx] = ((cYr * r00 + cYg * g00 + cYb * b00 + 32768) shr 16).coerceIn(0, 255).toByte()
+                out[yOut0 + tx + 1] = ((cYr * r01 + cYg * g01 + cYb * b01 + 32768) shr 16).coerceIn(0, 255).toByte()
+                out[yOut1 + tx] = ((cYr * r10 + cYg * g10 + cYb * b10 + 32768) shr 16).coerceIn(0, 255).toByte()
+                out[yOut1 + tx + 1] = ((cYr * r11 + cYg * g11 + cYb * b11 + 32768) shr 16).coerceIn(0, 255).toByte()
+
+                val rAvg = (r00 + r01 + r10 + r11 + 2) shr 2
+                val gAvg = (g00 + g01 + g10 + g11 + 2) shr 2
+                val bAvg = (b00 + b01 + b10 + b11 + 2) shr 2
+
+                out[uvRow + tx] = (128 + ((cUbr * rAvg + cUbg * gAvg + cUbb * bAvg + 32768) shr 16)).coerceIn(0, 255).toByte()
+                out[uvRow + tx + 1] = (128 + ((cVrr * rAvg + cVrg * gAvg + cVrb * bAvg + 32768) shr 16)).coerceIn(0, 255).toByte()
+
+                tx += 2
+            }
+            ty += 2
         }
     }
 

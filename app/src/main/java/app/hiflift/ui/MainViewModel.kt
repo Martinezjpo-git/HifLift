@@ -326,6 +326,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setFilenameTemplate(template: String) = viewModelScope.launch { store.update { it.copy(filenameTemplate = template) } }
     fun setSkipConverted(skip: Boolean) = viewModelScope.launch { store.update { it.copy(skipAlreadyConverted = skip) } }
     fun setCopyPairedArw(copy: Boolean) = viewModelScope.launch { store.update { it.copy(copyPairedArw = copy) } }
+    fun setTenBitHeic(tenBit: Boolean) = viewModelScope.launch { store.update { it.copy(tenBitHeic = tenBit) } }
     fun clearConvertedHistory() = viewModelScope.launch {
         store.clearConvertedHistory()
         _state.update { it.copy(message = "Conversion history cleared") }

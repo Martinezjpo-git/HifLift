@@ -101,6 +101,7 @@ class MainActivity : ComponentActivity() {
                         onFilenameTemplateChange = vm::setFilenameTemplate,
                         onSkipConvertedChange = vm::setSkipConverted,
                         onCopyPairedArwChange = vm::setCopyPairedArw,
+                        onTenBitHeicChange = vm::setTenBitHeic,
                         onClearHistory = vm::clearConvertedHistory,
                     )
                 }

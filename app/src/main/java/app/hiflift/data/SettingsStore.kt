@@ -30,6 +30,7 @@ data class AppSettings(
     val filenameTemplate: String = "{name}",
     val skipAlreadyConverted: Boolean = true,
     val copyPairedArw: Boolean = false,
+    val tenBitHeic: Boolean = false,
     val sourceTreeUri: String? = null,
     val sourceLabel: String? = null,
     val sdOutputTreeUri: String? = null,
@@ -41,6 +42,7 @@ data class AppSettings(
         quality = quality,
         sdrStyle = sdrStyle,
         preserveMetadata = true,
+        tenBitHeic = tenBitHeic,
     )
 }
 
@@ -54,6 +56,7 @@ class SettingsStore(private val context: Context) {
         val FILENAME_TEMPLATE = stringPreferencesKey("filename_template")
         val SKIP_CONVERTED = booleanPreferencesKey("skip_converted")
         val COPY_ARW = booleanPreferencesKey("copy_arw")
+        val TEN_BIT_HEIC = booleanPreferencesKey("ten_bit_heic")
         val SOURCE_URI = stringPreferencesKey("source_tree_uri")
         val SOURCE_LABEL = stringPreferencesKey("source_label")
         val SD_OUT_URI = stringPreferencesKey("sd_out_tree_uri")
@@ -74,6 +77,7 @@ class SettingsStore(private val context: Context) {
             filenameTemplate = p[Keys.FILENAME_TEMPLATE] ?: "{name}",
             skipAlreadyConverted = p[Keys.SKIP_CONVERTED] ?: true,
             copyPairedArw = p[Keys.COPY_ARW] ?: false,
+            tenBitHeic = p[Keys.TEN_BIT_HEIC] ?: false,
             sourceTreeUri = p[Keys.SOURCE_URI],
             sourceLabel = p[Keys.SOURCE_LABEL],
             sdOutputTreeUri = p[Keys.SD_OUT_URI],
@@ -98,6 +102,7 @@ class SettingsStore(private val context: Context) {
                 filenameTemplate = p[Keys.FILENAME_TEMPLATE] ?: "{name}",
                 skipAlreadyConverted = p[Keys.SKIP_CONVERTED] ?: true,
                 copyPairedArw = p[Keys.COPY_ARW] ?: false,
+                tenBitHeic = p[Keys.TEN_BIT_HEIC] ?: false,
                 sourceTreeUri = p[Keys.SOURCE_URI],
                 sourceLabel = p[Keys.SOURCE_LABEL],
                 sdOutputTreeUri = p[Keys.SD_OUT_URI],
@@ -113,6 +118,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.FILENAME_TEMPLATE] = next.filenameTemplate
             p[Keys.SKIP_CONVERTED] = next.skipAlreadyConverted
             p[Keys.COPY_ARW] = next.copyPairedArw
+            p[Keys.TEN_BIT_HEIC] = next.tenBitHeic
             if (next.sourceTreeUri != null) p[Keys.SOURCE_URI] = next.sourceTreeUri else p.remove(Keys.SOURCE_URI)
             if (next.sourceLabel != null) p[Keys.SOURCE_LABEL] = next.sourceLabel else p.remove(Keys.SOURCE_LABEL)
             if (next.sdOutputTreeUri != null) p[Keys.SD_OUT_URI] = next.sdOutputTreeUri else p.remove(Keys.SD_OUT_URI)

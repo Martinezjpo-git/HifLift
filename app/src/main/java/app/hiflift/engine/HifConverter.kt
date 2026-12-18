@@ -50,6 +50,7 @@ data class ConvertOptions(
     val quality: Int = 95,
     val sdrStyle: SdrStyle = SdrStyle.NATURAL,
     val preserveMetadata: Boolean = true,
+    val tenBitHeic: Boolean = false,
 )
 
 data class HifInspection(
@@ -211,8 +212,8 @@ object HifConverter {
         val orientation = if (irot != null && irot != 0) 1 else (exifObj?.orientation ?: 1)
         val sourceIsHdr = nclx?.isHlg == true || nclx?.isPq == true
 
-        // Fast path for 10-bit SDR HIF -> true 10-bit 4:2:0 HEIC via hardware encoder (no 8-bit quantization!)
-        if (!sourceIsHdr && options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable()) {
+        // Fast path for SDR HIF -> hardware 4:2:0 HEIC (8-bit for Samsung Gallery zoom, or 10-bit archival)
+        if (!sourceIsHdr && options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable(options.tenBitHeic)) {
             val decoded10 = decodeSafe(bytes, 0, 0, prefer10Bit = true)
             val oriented = try {
                 rotateBitmapIfNeeded(decoded10, orientation)
@@ -229,10 +230,11 @@ object HifConverter {
                     )
                 } else null
                 val encoded = runCatching {
-                    HardwareHeicEncoder.encode10BitHeic(
+                    HardwareHeicEncoder.encodeHeic(
                         bitmap = oriented,
                         exifTiff = patchedExif,
                         quality = options.quality,
+                        tenBit = options.tenBitHeic,
                     )
                 }.getOrElse {
                     encodeBitmap(oriented, patchedExif, options)
@@ -274,9 +276,9 @@ object HifConverter {
                 )
             } else null
 
-            val encoded = if (!rendered.isHdr && options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable()) {
+            val encoded = if (!rendered.isHdr && options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable(options.tenBitHeic)) {
                 runCatching {
-                    HardwareHeicEncoder.encode10BitHeic(rendered.base, patchedExif, options.quality)
+                    HardwareHeicEncoder.encodeHeic(rendered.base, patchedExif, options.quality, tenBit = options.tenBitHeic)
                 }.getOrElse {
                     encodeBitmap(rendered.base, patchedExif, options)
                 }

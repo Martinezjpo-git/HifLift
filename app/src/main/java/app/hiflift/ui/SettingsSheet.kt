@@ -50,6 +50,7 @@ fun SettingsSheet(
     onFilenameTemplateChange: (String) -> Unit,
     onSkipConvertedChange: (Boolean) -> Unit,
     onCopyPairedArwChange: (Boolean) -> Unit,
+    onTenBitHeicChange: (Boolean) -> Unit,
     onClearHistory: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -184,6 +185,12 @@ fun SettingsSheet(
             HorizontalDivider()
 
             // Toggles
+            ToggleRow(
+                title = "10-bit HEIC (archival)",
+                subtitle = "Preserves full 10-bit depth, but Samsung Gallery's zoom-in tile viewer has a bug with 10-bit HEIC (Google Photos & Windows work fine)",
+                checked = settings.tenBitHeic,
+                onCheckedChange = onTenBitHeicChange,
+            )
             ToggleRow(
                 title = "Skip already converted files",
                 subtitle = "Recognises files already converted from this card (${settings.convertedKeys.size} tracked)",
