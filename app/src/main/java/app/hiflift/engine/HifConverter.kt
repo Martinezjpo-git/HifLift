@@ -112,7 +112,7 @@ object HifConverter {
             val irot = heif.irot()
             val thumbId = heif.bestThumbnailId()
             val rawBitmap = if (thumbId != null) {
-                val mini = heif.extractItemAsHeif(thumbId)
+                val mini = HeifFile.normalizeMatrixForDecoder(heif.extractItemAsHeif(thumbId))
                 coder.decodeSampled(
                     mini,
                     maxDim,
@@ -122,7 +122,7 @@ object HifConverter {
                     ScalingQuality.DEFAULT,
                 )
             } else {
-                val all = src.read(0, src.size.toInt())
+                val all = HeifFile.normalizeMatrixForDecoder(src.read(0, src.size.toInt()))
                 coder.decodeSampled(
                     all,
                     maxDim,
@@ -249,6 +249,7 @@ object HifConverter {
     }
 
     private fun decodeSafe(bytes: ByteArray, w: Int, h: Int): Bitmap {
+        val patched = HeifFile.normalizeMatrixForDecoder(bytes)
         val configs = listOf(
             PreferredColorConfig.RGBA_F16,
             PreferredColorConfig.RGBA_1010102,
@@ -258,9 +259,9 @@ object HifConverter {
         for (cfg in configs) {
             try {
                 return if (w > 0 && h > 0) {
-                    coder.decodeSampled(bytes, w, h, cfg, ScaleMode.FIT, ScalingQuality.DEFAULT)
+                    coder.decodeSampled(patched, w, h, cfg, ScaleMode.FIT, ScalingQuality.DEFAULT)
                 } else {
-                    coder.decode(bytes, cfg)
+                    coder.decode(patched, cfg)
                 }
             } catch (t: Throwable) {
                 lastError = t

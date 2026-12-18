@@ -134,6 +134,170 @@ class HeifFile private constructor(private val src: ByteSource, private val meta
             val type = String(head, 4, 4, Charsets.ISO_8859_1)
             return type == "ftyp"
         }
+
+        /**
+         * Sony cameras write matrix_coefficients = 5 (BT.470BG) in both the HEIF colr/nclx box
+         * and the HEVC SPS VUI. BT.470BG is mathematically identical to 6 (BT.601 / SMPTE 170M:
+         * KR=0.299, KB=0.114), but avif-coder only accepts 6.
+         * Returns a patched in-memory copy when matrix == 5 is found; originals are never modified.
+         */
+        fun normalizeMatrixForDecoder(data: ByteArray): ByteArray {
+            var copy: ByteArray? = null
+            var p = 0
+            while (p + 8 <= data.size) {
+                val r = BoxReader(data, p, data.size)
+                var sz = r.u32()
+                val type = r.fourcc()
+                var hdr = 8
+                if (sz == 1L) { sz = r.u64(); hdr = 16 } else if (sz == 0L) sz = (data.size - p).toLong()
+                if (sz < hdr || p + sz > data.size) break
+                if (type == "meta") {
+                    val mEnd = (p + sz).toInt()
+                    var detectedPrimaries = -1
+                    var detectedTransfer = -1
+                    var detectedFullRange = -1
+                    var needsSpsPatch = false
+
+                    for (mb in childBoxes(data, p + hdr + 4, mEnd)) {
+                        if (mb.type != "iprp") continue
+                        for (ib in childBoxes(data, mb.payloadStart, mb.end)) {
+                            if (ib.type != "ipco") continue
+                            val props = childBoxes(data, ib.payloadStart, ib.end)
+                            // Pass 1: patch colr/nclx boxes and record colour description
+                            for (pb in props) {
+                                if (pb.type == "colr" && pb.size >= 19 &&
+                                    String(data, pb.payloadStart, 4, Charsets.ISO_8859_1) == "nclx"
+                                ) {
+                                    val pr = BoxReader(data, pb.payloadStart + 4, pb.end)
+                                    val prim = pr.u16()
+                                    val trans = pr.u16()
+                                    val mat = pr.u16()
+                                    val fr = if ((pr.u8() and 0x80) != 0) 1 else 0
+                                    if (mat == 5) {
+                                        val dst = copy ?: data.copyOf().also { copy = it }
+                                        val matPos = pb.payloadStart + 8
+                                        dst[matPos] = 0
+                                        dst[matPos + 1] = 6
+                                        detectedPrimaries = prim
+                                        detectedTransfer = trans
+                                        detectedFullRange = fr
+                                        needsSpsPatch = true
+                                    }
+                                }
+                            }
+                            // Pass 2: patch HEVC SPS VUI matrix_coeffs (5 -> 6) inside hvcC boxes
+                            if (needsSpsPatch) {
+                                val dst = copy ?: data.copyOf().also { copy = it }
+                                for (pb in props) {
+                                    if (pb.type == "hvcC") {
+                                        patchHvccSpsMatrix(
+                                            dst, pb.payloadStart, pb.end,
+                                            detectedPrimaries, detectedTransfer, detectedFullRange,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+                p += sz.toInt()
+            }
+            return copy ?: data
+        }
+
+        private fun patchHvccSpsMatrix(
+            buf: ByteArray,
+            start: Int,
+            end: Int,
+            primaries: Int,
+            transfer: Int,
+            fullRange: Int,
+        ) {
+            if (start + 23 > end) return
+            val numArrays = buf[start + 22].toInt() and 0xFF
+            var q = start + 23
+            for (a in 0 until numArrays) {
+                if (q + 3 > end) return
+                val nalType = buf[q].toInt() and 0x3F
+                val cnt = ((buf[q + 1].toInt() and 0xFF) shl 8) or (buf[q + 2].toInt() and 0xFF)
+                q += 3
+                for (k in 0 until cnt) {
+                    if (q + 2 > end) return
+                    val nlen = ((buf[q].toInt() and 0xFF) shl 8) or (buf[q + 1].toInt() and 0xFF)
+                    q += 2
+                    if (q + nlen > end) return
+                    if (nalType == 33 && nlen > 8) {
+                        patchSpsVuiMatrixInPlace(buf, q, nlen, primaries, transfer, fullRange)
+                    }
+                    q += nlen
+                }
+            }
+        }
+
+        /**
+         * Locates the VUI colour_description bit-pattern near the end of an HEVC SPS NAL unit
+         * (video_signal_type_present_flag=1, video_format=5, full_range, colour_description_present=1,
+         * primaries, transfer, matrix=5) and updates matrix_coeffs from 5 (BT.470BG) to 6 (BT.601).
+         */
+        private fun patchSpsVuiMatrixInPlace(
+            buf: ByteArray,
+            nalOffset: Int,
+            nalLen: Int,
+            primaries: Int,
+            transfer: Int,
+            fullRange: Int,
+        ) {
+            // Decode EBSP -> RBSP while keeping raw offset map
+            val rbsp = ByteArray(nalLen)
+            val rawMap = IntArray(nalLen)
+            var rLen = 0
+            var zeros = 0
+            for (i in 0 until nalLen) {
+                val b = buf[nalOffset + i].toInt() and 0xFF
+                if (zeros == 2 && b == 3) {
+                    zeros = 0
+                    continue
+                }
+                rbsp[rLen] = b.toByte()
+                rawMap[rLen] = nalOffset + i
+                rLen++
+                zeros = if (b == 0) zeros + 1 else 0
+            }
+
+            // Build the 30-bit target: [1][101][fullRange][1][primaries:8][transfer:8][5:8]
+            val prefix6 = (1 shl 5) or (5 shl 2) or ((fullRange and 1) shl 1) or 1
+            val target30 = (prefix6.toLong() shl 24) or
+                ((primaries.toLong() and 0xFF) shl 16) or
+                ((transfer.toLong() and 0xFF) shl 8) or
+                5L
+
+            val totalBits = rLen * 8
+            val searchStart = ((rLen - 40).coerceAtLeast(2)) * 8
+            for (bitPos in (totalBits - 30) downTo searchStart) {
+                var acc = 0L
+                for (j in 0 until 30) {
+                    val bp = bitPos + j
+                    val bit = (rbsp[bp ushr 3].toInt() ushr (7 - (bp and 7))) and 1
+                    acc = (acc shl 1) or bit.toLong()
+                }
+                if (acc == target30) {
+                    // Flip matrix_coeffs from 5 (0b00000101) to 6 (0b00000110) at bitPos + 22..29
+                    val mStart = bitPos + 22
+                    for (j in 0 until 8) {
+                        val bp = mStart + j
+                        val byteIdx = bp ushr 3
+                        val shift = 7 - (bp and 7)
+                        val newBit = (6 ushr (7 - j)) and 1
+                        val cur = rbsp[byteIdx].toInt() and 0xFF
+                        val next = if (newBit == 1) (cur or (1 shl shift)) else (cur and (1 shl shift).inv())
+                        rbsp[byteIdx] = next.toByte()
+                        buf[rawMap[byteIdx]] = next.toByte()
+                    }
+                    return
+                }
+            }
+        }
     }
 
     private fun parse() {
