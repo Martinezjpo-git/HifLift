@@ -2,6 +2,12 @@
 
 All notable changes to **HifLift** are documented in this file.
 
+## [0.2.1] - 2026-12-18
+
+### Added
+- **SDR tone mapping & Vivid preset**: **Punchy**, **Vivid**, and **Bright** looks now apply an S-curve contrast (deeper darks, brighter highlights with smooth shoulder roll-off) and hue-preserving colour pop to SDR 4:2:0 HEIC conversions as well as HDR bases—while keeping hardware-accelerated encoding speed.
+- **Before / After toggle for SDR preview**: Tap the top-right chip in the Preview screen to compare **Original** vs. your chosen **Punchy / Vivid / Bright** look in real time.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

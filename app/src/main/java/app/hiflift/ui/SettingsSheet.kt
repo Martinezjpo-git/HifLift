@@ -1,5 +1,6 @@
 package app.hiflift.ui
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -105,9 +106,12 @@ fun SettingsSheet(
                 valueRange = 60f..100f,
             )
 
-            // SDR Rendering Style
-            Text("SDR rendering (non-HDR screens)", style = MaterialTheme.typography.titleSmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Tone mapping / look style
+            Text("Look & tone mapping", style = MaterialTheme.typography.titleSmall)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 SdrStyle.entries.forEach { style ->
                     FilterChip(
                         selected = settings.sdrStyle == style,

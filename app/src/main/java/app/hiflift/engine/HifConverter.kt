@@ -212,8 +212,10 @@ object HifConverter {
         val orientation = if (irot != null && irot != 0) 1 else (exifObj?.orientation ?: 1)
         val sourceIsHdr = nclx?.isHlg == true || nclx?.isPq == true
 
-        // Fast path for SDR HIF -> hardware 4:2:0 HEIC (8-bit for Samsung Gallery zoom, or 10-bit archival)
-        if (!sourceIsHdr && options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable(options.tenBitHeic)) {
+        // Zero-copy fast path for SDR HIF when Natural look is selected (no tone-mapping needed).
+        if (!sourceIsHdr && options.sdrStyle == SdrStyle.NATURAL &&
+            options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable(options.tenBitHeic)
+        ) {
             val decoded10 = decodeSafe(bytes, 0, 0, prefer10Bit = true)
             val oriented = try {
                 rotateBitmapIfNeeded(decoded10, orientation)
@@ -254,7 +256,7 @@ object HifConverter {
             }
         }
 
-        val decoded = decodeSafe(bytes, 0, 0, prefer10Bit = false)
+        val decoded = decodeSafe(bytes, 0, 0, prefer10Bit = !sourceIsHdr)
         val rendered = try {
             HdrRenderer.render(
                 src = decoded,

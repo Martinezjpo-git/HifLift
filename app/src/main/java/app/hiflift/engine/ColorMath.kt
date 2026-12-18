@@ -64,15 +64,16 @@ object ColorMath {
     fun log2(x: Float): Float = (ln(x.toDouble()) / ln(2.0)).toFloat()
 }
 
-/** How the SDR base image (what non-HDR screens and apps see) is rendered from the HDR source. */
+/** How the image (or SDR base for HDR files) is tone-mapped and coloured. */
 enum class SdrStyle(val label: String, val description: String) {
-    NATURAL("Natural", "Faithful midtones, gentle highlight roll-off"),
-    PUNCHY("Punchy", "More contrast and colour, like a phone camera"),
+    NATURAL("Natural", "Faithful to Sony's camera rendering"),
+    PUNCHY("Punchy", "Deeper darks, brighter highlights, richer colour"),
+    VIVID("Vivid", "Bold S-curve contrast and strong colour pop"),
     BRIGHT("Bright", "Lifted exposure, soft highlights");
 
-    /** Parameters: exposure multiplier, log-contrast, shoulder knee (linear), saturation. */
-    internal val exposure: Float get() = when (this) { NATURAL -> 1.0f; PUNCHY -> 1.05f; BRIGHT -> 1.3f }
-    internal val contrast: Float get() = when (this) { NATURAL -> 1.0f; PUNCHY -> 1.12f; BRIGHT -> 0.95f }
-    internal val knee: Float get() = when (this) { NATURAL -> 0.65f; PUNCHY -> 0.6f; BRIGHT -> 0.5f }
-    internal val saturation: Float get() = when (this) { NATURAL -> 1.0f; PUNCHY -> 1.12f; BRIGHT -> 1.04f }
+    /** Parameters: exposure multiplier, log-contrast (S-curve around 18% grey), shoulder knee, saturation. */
+    internal val exposure: Float get() = when (this) { NATURAL -> 1.0f; PUNCHY -> 1.06f; VIVID -> 1.10f; BRIGHT -> 1.30f }
+    internal val contrast: Float get() = when (this) { NATURAL -> 1.0f; PUNCHY -> 1.20f; VIVID -> 1.32f; BRIGHT -> 0.95f }
+    internal val knee: Float get() = when (this) { NATURAL -> 0.65f; PUNCHY -> 0.62f; VIVID -> 0.58f; BRIGHT -> 0.50f }
+    internal val saturation: Float get() = when (this) { NATURAL -> 1.0f; PUNCHY -> 1.16f; VIVID -> 1.28f; BRIGHT -> 1.05f }
 }

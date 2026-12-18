@@ -8,6 +8,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -115,16 +117,18 @@ fun PreviewScreen(
         }
     }
 
-    // Re-render preview whenever bytes, SDR style, or HDR/SDR toggle changes
+    // Re-render preview whenever bytes, SDR style, or Before/After toggle changes
     LaunchedEffect(rawBytes, settings.sdrStyle, showHdr) {
         val bytes = rawBytes ?: return@LaunchedEffect
         isLoading = true
         errorText = null
+        val isSourceHdr = item.isHdr == true
+        val effectiveStyle = if (!isSourceHdr && !showHdr) SdrStyle.NATURAL else settings.sdrStyle
         val res = runCatching {
             HifConverter.decodePreview(
                 bytes = bytes,
                 maxDim = 2048,
-                style = settings.sdrStyle,
+                style = effectiveStyle,
                 makeGainmap = showHdr,
             )
         }
@@ -250,11 +254,19 @@ fun PreviewScreen(
                         Text(meta, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
                     }
                 }
-                // Before/After HDR vs SDR toggle
+                // Before/After toggle: HDR vs SDR base for HDR photos, Styled vs Original for SDR photos
                 FilterChip(
                     selected = showHdr,
                     onClick = { showHdr = !showHdr },
-                    label = { Text(if (showHdr) "HDR" else "SDR base") },
+                    label = {
+                        Text(
+                            if (isHdrImage) {
+                                if (showHdr) "HDR" else "SDR base"
+                            } else {
+                                if (showHdr) settings.sdrStyle.label else "Original"
+                            }
+                        )
+                    },
                     leadingIcon = {
                         Icon(Icons.Default.HdrOn, contentDescription = null)
                     },
@@ -281,17 +293,19 @@ fun PreviewScreen(
                     Spacer(Modifier.height(8.dp))
                 }
 
-                // SDR Rendering style picker
+                // Look / tone-mapping style picker
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("SDR look", style = MaterialTheme.typography.labelMedium, color = Color.LightGray)
+                    Text("Look", style = MaterialTheme.typography.labelMedium, color = Color.LightGray)
                     SdrStyle.entries.forEach { style ->
                         FilterChip(
                             selected = settings.sdrStyle == style,
-                            onClick = { onSdrStyleChange(style) },
+                            onClick = { onSdrStyleChange(style); showHdr = true },
                             label = { Text(style.label) },
                         )
                     }
