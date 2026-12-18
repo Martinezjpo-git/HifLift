@@ -172,6 +172,19 @@ class HifConversionInstrumentedTest {
         assertEquals(7008, decodedNative.width)
         assertEquals(4672, decodedNative.height)
         decodedNative.recycle()
+
+        // Also test BitmapRegionDecoder (zoom-in tile decoding)
+        val regionDecoder = android.graphics.BitmapRegionDecoder.newInstance(outFile.absolutePath)
+        val region = regionDecoder.decodeRegion(android.graphics.Rect(1000, 1000, 2024, 2024), null)
+        assertNotNull("Region decode returned null", region)
+        val centerPixel = region.getPixel(512, 512)
+        android.util.Log.i(
+            "HifDiag",
+            "BitmapRegionDecoder OK! ${region.width}x${region.height} config=${region.config} centerPixel=0x${Integer.toHexString(centerPixel)}"
+        )
+        assertTrue("Zoomed region should not be all-black", (centerPixel and 0x00FFFFFF) != 0)
+        region.recycle()
+        regionDecoder.recycle()
         outFile.delete()
     }
 }

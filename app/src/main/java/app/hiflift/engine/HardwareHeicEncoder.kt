@@ -412,9 +412,10 @@ object HeifGridWriter {
         ipmaOut.write(u32((tileCount + 1).toLong()))
         for (id in 1..tileCount) {
             ipmaOut.write(u16(id))
-            ipmaOut.write(2) // 2 associations: hvcC (essential) + ispeTile
+            ipmaOut.write(3) // hvcC (essential), ispeTile, pixi
             ipmaOut.write(0x80 or 1)
             ipmaOut.write(2)
+            ipmaOut.write(5)
         }
         // Grid item: ispeFull, colr, pixi
         ipmaOut.write(u16(gridId))
@@ -428,12 +429,12 @@ object HeifGridWriter {
         val hdlr = fullBox("hdlr", 0, 0, u32(0) + ascii("pict") + ByteArray(12) + byteArrayOf(0))
         val pitm = fullBox("pitm", 0, 0, u16(gridId))
 
-        // iinf
+        // iinf: tile items MUST have flags=1 (hidden) per ISO/IEC 23008-12 / MIAF
         val itemCount = tileCount + 1 + if (exifId > 0) 1 else 0
         val iinfOut = ByteArrayOutputStream()
         iinfOut.write(u16(itemCount))
         for (id in 1..tileCount) {
-            iinfOut.write(fullBox("infe", 2, 0, u16(id) + u16(0) + ascii("hvc1") + byteArrayOf(0)))
+            iinfOut.write(fullBox("infe", 2, 1, u16(id) + u16(0) + ascii("hvc1") + byteArrayOf(0)))
         }
         iinfOut.write(fullBox("infe", 2, 0, u16(gridId) + u16(0) + ascii("grid") + byteArrayOf(0)))
         if (exifId > 0) {
@@ -520,15 +521,22 @@ object HeifGridWriter {
     }
 
     private fun buildHvccBox(vps: ByteArray, sps: ByteArray, pps: ByteArray, bitDepth: Int): ByteArray {
+        // Extract the exact 12-byte profile_tier_level from SPS RBSP (starts at byte 3 of SPS RBSP:
+        // 2-byte NAL header + 1 byte [vps_id(4), max_sub_layers_minus1(3), temporal_id_nesting(1)]).
+        val spsRbsp = ebspToRbsp(sps)
+        val ptl = if (spsRbsp.size >= 15) {
+            spsRbsp.copyOfRange(3, 15)
+        } else {
+            byteArrayOf(
+                if (bitDepth > 8) 2 else 1,
+                if (bitDepth > 8) 0x20 else 0x60, 0, 0, 0,
+                0xB0.toByte(), 0, 0, 0, 0, 0,
+                93,
+            )
+        }
         val out = ByteArrayOutputStream()
         out.write(1) // configurationVersion = 1
-        // general_profile_space(0), tier(0), profile_idc(2 = Main 10)
-        out.write(if (bitDepth > 8) 2 else 1)
-        // general_profile_compatibility_flags (Main 10 bit)
-        out.write(u32(if (bitDepth > 8) 0x20000000L else 0x60000000L))
-        // general_constraint_indicator_flags (6 bytes: progressive source)
-        out.write(byteArrayOf(0x90.toByte(), 0, 0, 0, 0, 0))
-        out.write(120) // general_level_idc (Level 4.0)
+        out.write(ptl) // 12 bytes: profile_space/tier/idc(1) + compat(4) + constraint(6) + level_idc(1)
         out.write(u16(0xF000)) // min_spatial_segmentation_idc
         out.write(0xFC) // parallelismType
         out.write(0xFC or 1) // chromaFormat = 1 (4:2:0)
@@ -548,6 +556,21 @@ object HeifGridWriter {
         writeArray(33, sps)
         writeArray(34, pps)
         return box("hvcC", out.toByteArray())
+    }
+
+    private fun ebspToRbsp(nal: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(nal.size)
+        var zeros = 0
+        for (b in nal) {
+            val v = b.toInt() and 0xFF
+            if (zeros == 2 && v == 3) {
+                zeros = 0
+                continue
+            }
+            out.write(v)
+            zeros = if (v == 0) zeros + 1 else 0
+        }
+        return out.toByteArray()
     }
 
     private fun ascii(s: String) = s.toByteArray(Charsets.ISO_8859_1)
