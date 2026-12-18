@@ -19,6 +19,7 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import androidx.documentfile.provider.DocumentFile
 import app.hiflift.MainActivity
 import app.hiflift.R
 import app.hiflift.data.DestinationMode
@@ -37,6 +38,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.util.UUID
+
+enum class DuplicatePolicy {
+    SKIP,
+    REPLACE,
+    KEEP_BOTH,
+}
 
 class BatchConvertWorker(
     appContext: Context,
@@ -57,6 +64,9 @@ class BatchConvertWorker(
         val store = SettingsStore(applicationContext)
         val settings = store.current()
         val convertOptions = settings.toConvertOptions()
+        val duplicatePolicy = inputData.getString(KEY_DUPLICATE_POLICY)
+            ?.let { runCatching { DuplicatePolicy.valueOf(it) }.getOrNull() }
+            ?: if (settings.skipAlreadyConverted) DuplicatePolicy.SKIP else DuplicatePolicy.KEEP_BOTH
 
         // Pre-flight space check for phone storage
         if (settings.destinationMode == DestinationMode.PHONE_GALLERY) {
@@ -90,8 +100,8 @@ class BatchConvertWorker(
                     gate.withPermit {
                         if (isStopped) return@withPermit
 
-                        val alreadyDone = settings.skipAlreadyConverted && item.stableKey in settings.convertedKeys
-                        if (alreadyDone) {
+                        val alreadyDone = item.stableKey in settings.convertedKeys
+                        if (alreadyDone && duplicatePolicy == DuplicatePolicy.SKIP) {
                             lock.withLock {
                                 skipped++
                                 finished++
@@ -107,6 +117,18 @@ class BatchConvertWorker(
                         try {
                             val bytes = SourceScanner.readAllBytes(applicationContext, item.uri)
                             val out = HifConverter.convert(bytes, convertOptions)
+                            // If replacing an existing converted file in Gallery/SD, remove the previous one first.
+                            if (alreadyDone && duplicatePolicy == DuplicatePolicy.REPLACE) {
+                                store.getOutputUri(item.stableKey)?.let { oldStr ->
+                                    val oldUri = Uri.parse(oldStr)
+                                    val deleted = runCatching {
+                                        applicationContext.contentResolver.delete(oldUri, null, null) > 0
+                                    }.getOrDefault(false)
+                                    if (!deleted) {
+                                        runCatching { DocumentFile.fromSingleUri(applicationContext, oldUri)?.delete() }
+                                    }
+                                }
+                            }
                             val saved = OutputWriter.save(
                                 context = applicationContext,
                                 output = out,
@@ -120,7 +142,7 @@ class BatchConvertWorker(
                                 captureTimeMillis = out.captureTimeMillis ?: item.effectiveTimeMillis,
                                 settings = settings,
                             )
-                            store.markConverted(item.stableKey)
+                            store.markConverted(item.stableKey, saved.outputUri.toString())
                             lock.withLock {
                                 outputUris += saved.outputUri.toString()
                                 converted++
@@ -258,12 +280,22 @@ class BatchConvertWorker(
         const val KEY_FAILED = "failed"
         const val KEY_CURRENT = "current"
         const val KEY_ERROR = "error"
+        const val KEY_DUPLICATE_POLICY = "duplicate_policy"
 
-        fun enqueue(context: Context, items: List<PhotoItem>): String {
+        fun enqueue(
+            context: Context,
+            items: List<PhotoItem>,
+            duplicatePolicy: DuplicatePolicy = DuplicatePolicy.SKIP,
+        ): String {
             val jobId = UUID.randomUUID().toString()
             writeJobManifest(jobManifestFile(context, jobId), items)
             val req = OneTimeWorkRequestBuilder<BatchConvertWorker>()
-                .setInputData(workDataOf(KEY_JOB_ID to jobId))
+                .setInputData(
+                    workDataOf(
+                        KEY_JOB_ID to jobId,
+                        KEY_DUPLICATE_POLICY to duplicatePolicy.name,
+                    )
+                )
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build()
             WorkManager.getInstance(context)

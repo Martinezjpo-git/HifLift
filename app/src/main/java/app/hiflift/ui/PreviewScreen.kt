@@ -76,6 +76,7 @@ fun PreviewScreen(
     onFormatChange: (OutputFormat) -> Unit,
     onQualityChange: (Int) -> Unit,
     onSdrStyleChange: (SdrStyle) -> Unit,
+    onHdrBoostChange: (Boolean) -> Unit,
     onConvert: () -> Unit,
 ) {
     BackHandler(onBack = onClose)
@@ -117,8 +118,8 @@ fun PreviewScreen(
         }
     }
 
-    // Re-render preview whenever bytes, SDR style, or Before/After toggle changes
-    LaunchedEffect(rawBytes, settings.sdrStyle, showHdr) {
+    // Re-render preview whenever bytes, look style, HDR boost, or Before/After toggle changes
+    LaunchedEffect(rawBytes, settings.sdrStyle, settings.hdrBoost, showHdr) {
         val bytes = rawBytes ?: return@LaunchedEffect
         isLoading = true
         errorText = null
@@ -127,9 +128,10 @@ fun PreviewScreen(
         val res = runCatching {
             HifConverter.decodePreview(
                 bytes = bytes,
-                maxDim = 2048,
+                maxDim = 4096,
                 style = effectiveStyle,
                 makeGainmap = showHdr,
+                hdrBoost = settings.hdrBoost && showHdr,
             )
         }
         res.onSuccess { r ->
@@ -146,7 +148,7 @@ fun PreviewScreen(
     }
 
     // Estimate output file size (debounced when dragging the quality slider)
-    LaunchedEffect(rawBytes, settings.outputFormat, settings.quality, settings.sdrStyle) {
+    LaunchedEffect(rawBytes, settings.outputFormat, settings.quality, settings.sdrStyle, settings.hdrBoost) {
         val bytes = rawBytes ?: return@LaunchedEffect
         estimatedSize = null
         delay(250)
@@ -157,6 +159,7 @@ fun PreviewScreen(
                     format = settings.outputFormat,
                     quality = settings.quality,
                     sdrStyle = settings.sdrStyle,
+                    hdrBoost = settings.hdrBoost,
                 ),
             )
         }.getOrNull()
@@ -172,13 +175,13 @@ fun PreviewScreen(
         contentColor = Color.White,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Interactive zoomable image canvas
+            // Interactive zoomable image canvas (up to 10x zoom on 4096px detail)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(item.uri) {
                         detectTransformGestures { _, panChange, zoomChange, _ ->
-                            val nextZoom = (zoom * zoomChange).coerceIn(1f, 4f)
+                            val nextZoom = (zoom * zoomChange).coerceIn(1f, 10f)
                             zoom = nextZoom
                             pan = if (nextZoom > 1f) pan + panChange else Offset.Zero
                         }
@@ -186,10 +189,10 @@ fun PreviewScreen(
                     .pointerInput(item.uri) {
                         detectTapGestures(
                             onDoubleTap = {
-                                if (zoom > 1.1f) {
-                                    zoom = 1f; pan = Offset.Zero
-                                } else {
-                                    zoom = 2.5f
+                                when {
+                                    zoom < 2.2f -> zoom = 3f
+                                    zoom < 5.0f -> zoom = 6f
+                                    else -> { zoom = 1f; pan = Offset.Zero }
                                 }
                             }
                         )
@@ -311,9 +314,11 @@ fun PreviewScreen(
                     }
                 }
 
-                // Format picker
+                // Format picker + HDR Boost toggle
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -325,6 +330,12 @@ fun PreviewScreen(
                             label = { Text(fmt.shortLabel) },
                         )
                     }
+                    FilterChip(
+                        selected = settings.hdrBoost,
+                        onClick = { onHdrBoostChange(!settings.hdrBoost); showHdr = true },
+                        label = { Text("HDR Boost") },
+                        leadingIcon = { Icon(Icons.Default.HdrOn, contentDescription = null) },
+                    )
                 }
 
                 // Quality slider + estimated output size

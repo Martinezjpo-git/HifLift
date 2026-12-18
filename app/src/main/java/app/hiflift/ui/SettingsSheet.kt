@@ -52,6 +52,7 @@ fun SettingsSheet(
     onSkipConvertedChange: (Boolean) -> Unit,
     onCopyPairedArwChange: (Boolean) -> Unit,
     onTenBitHeicChange: (Boolean) -> Unit,
+    onHdrBoostChange: (Boolean) -> Unit,
     onClearHistory: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -189,6 +190,12 @@ fun SettingsSheet(
             HorizontalDivider()
 
             // Toggles
+            ToggleRow(
+                title = "HDR Boost for SDR photos",
+                subtitle = "Generates an HDR gain map from 10-bit Sony highlights so photos glow in Super HDR on your S24 Ultra screen and Samsung Gallery",
+                checked = settings.hdrBoost,
+                onCheckedChange = onHdrBoostChange,
+            )
             ToggleRow(
                 title = "10-bit HEIC (archival)",
                 subtitle = "Preserves full 10-bit depth, but Samsung Gallery's zoom-in tile viewer has a bug with 10-bit HEIC (Google Photos & Windows work fine)",

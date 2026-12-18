@@ -12,6 +12,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
@@ -21,6 +25,7 @@ import app.hiflift.ui.HifLiftTheme
 import app.hiflift.ui.MainViewModel
 import app.hiflift.ui.PreviewScreen
 import app.hiflift.ui.SettingsSheet
+import app.hiflift.work.DuplicatePolicy
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
@@ -63,6 +68,7 @@ class MainActivity : ComponentActivity() {
                         onFormatChange = vm::setFormat,
                         onQualityChange = vm::setQuality,
                         onSdrStyleChange = vm::setSdrStyle,
+                        onHdrBoostChange = vm::setHdrBoost,
                         onConvert = { vm.convertSingle(preview) },
                     )
                 } else {
@@ -102,7 +108,53 @@ class MainActivity : ComponentActivity() {
                         onSkipConvertedChange = vm::setSkipConverted,
                         onCopyPairedArwChange = vm::setCopyPairedArw,
                         onTenBitHeicChange = vm::setTenBitHeic,
+                        onHdrBoostChange = vm::setHdrBoost,
                         onClearHistory = vm::clearConvertedHistory,
+                    )
+                }
+
+                val dup = state.duplicatePrompt
+                if (dup != null) {
+                    AlertDialog(
+                        onDismissRequest = vm::dismissDuplicatePrompt,
+                        title = {
+                            Text(
+                                if (dup.isSingle) "Already converted"
+                                else "${dup.alreadyConvertedCount} of ${dup.totalCount} already converted"
+                            )
+                        },
+                        text = {
+                            Text(
+                                if (dup.isSingle) {
+                                    "\"${dup.items.first().name}\" was already converted. Do you want to replace the existing photo in Gallery or keep both?"
+                                } else if (dup.newCount > 0) {
+                                    "${dup.alreadyConvertedCount} selected photo${if (dup.alreadyConvertedCount == 1) "" else "s"} were already converted. Skip them and convert only the ${dup.newCount} new ones, or replace them in Gallery?"
+                                } else {
+                                    "All ${dup.totalCount} selected photos were already converted. Replace them in Gallery or keep both copies?"
+                                }
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { vm.confirmDuplicatePolicy(DuplicatePolicy.REPLACE) }) {
+                                Text(if (dup.isSingle) "Replace in Gallery" else "Replace all")
+                            }
+                        },
+                        dismissButton = {
+                            Row {
+                                TextButton(onClick = vm::dismissDuplicatePrompt) {
+                                    Text("Cancel")
+                                }
+                                if (!dup.isSingle && dup.newCount > 0) {
+                                    TextButton(onClick = { vm.confirmDuplicatePolicy(DuplicatePolicy.SKIP) }) {
+                                        Text("Skip ${dup.alreadyConvertedCount}")
+                                    }
+                                } else {
+                                    TextButton(onClick = { vm.confirmDuplicatePolicy(DuplicatePolicy.KEEP_BOTH) }) {
+                                        Text("Keep both")
+                                    }
+                                }
+                            }
+                        },
                     )
                 }
             }

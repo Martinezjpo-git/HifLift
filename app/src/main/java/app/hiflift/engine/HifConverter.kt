@@ -51,6 +51,7 @@ data class ConvertOptions(
     val sdrStyle: SdrStyle = SdrStyle.NATURAL,
     val preserveMetadata: Boolean = true,
     val tenBitHeic: Boolean = false,
+    val hdrBoost: Boolean = true,
 )
 
 data class HifInspection(
@@ -149,6 +150,7 @@ object HifConverter {
         maxDim: Int = 2048,
         style: SdrStyle = SdrStyle.NATURAL,
         makeGainmap: Boolean = true,
+        hdrBoost: Boolean = true,
     ): RenderResult = withContext(Dispatchers.Default) {
         val heif = HeifFile.open(ArraySource(bytes))
         val nclx = heif.nclx()
@@ -164,6 +166,7 @@ object HifConverter {
                 style = style,
                 orientation = orientation,
                 makeGainmap = makeGainmap,
+                hdrBoost = hdrBoost,
             )
         } finally {
             decoded.recycle()
@@ -182,6 +185,7 @@ object HifConverter {
             maxDim = 1024,
             style = options.sdrStyle,
             makeGainmap = options.format != OutputFormat.SDR_HEIC,
+            hdrBoost = options.hdrBoost,
         )
         try {
             val encoded = encodeBitmap(preview.base, exifTiff = null, options = options)
@@ -212,8 +216,9 @@ object HifConverter {
         val orientation = if (irot != null && irot != 0) 1 else (exifObj?.orientation ?: 1)
         val sourceIsHdr = nclx?.isHlg == true || nclx?.isPq == true
 
-        // Zero-copy fast path for SDR HIF when Natural look is selected (no tone-mapping needed).
-        if (!sourceIsHdr && options.sdrStyle == SdrStyle.NATURAL &&
+        // Zero-copy fast path for SDR HIF when Natural look + no HDR boost is selected.
+        val wantsGainmap = options.format != OutputFormat.SDR_HEIC && (sourceIsHdr || options.hdrBoost)
+        if (!sourceIsHdr && !wantsGainmap && options.sdrStyle == SdrStyle.NATURAL &&
             options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable(options.tenBitHeic)
         ) {
             val decoded10 = decodeSafe(bytes, 0, 0, prefer10Bit = true)
@@ -264,6 +269,7 @@ object HifConverter {
                 style = options.sdrStyle,
                 orientation = orientation,
                 makeGainmap = options.format != OutputFormat.SDR_HEIC,
+                hdrBoost = options.hdrBoost,
             )
         } finally {
             decoded.recycle()

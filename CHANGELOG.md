@@ -2,6 +2,13 @@
 
 All notable changes to **HifLift** are documented in this file.
 
+## [0.2.2] - 2026-12-18
+
+### Added
+- **HDR Boost for SDR 10-bit Sony HIFs**: Computes a smooth highlight HDR gain map (`1.8×–2.5×` headroom) so bright highlights glow natively on your S24 Ultra's OLED screen in **HifLift Preview** (`COLOR_MODE_HDR`) and in **Samsung Gallery Super HDR** (while keeping full 33 MP zoom-in compatibility). Toggleable in Preview and Settings.
+- **High-res 10× zoom in Preview**: Upgraded preview decode from 2048 px to **4096 px** and pinch/double-tap zoom from 4× up to **10×** (double-tap cycles `1× → 3× → 6× → 1×`) so you can inspect original HIF detail before converting.
+- **Already-converted dialog (single & batch)**: Re-converting an already-converted photo now asks whether to **Replace in Gallery** (deletes the previous converted copy first so there are no duplicates), **Keep both**, or **Cancel**; batches with already-converted items offer **Skip N**, **Replace all**, or **Cancel**.
+
 ## [0.2.1] - 2026-12-18
 
 ### Added

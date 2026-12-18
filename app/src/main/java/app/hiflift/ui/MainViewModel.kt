@@ -18,6 +18,7 @@ import app.hiflift.engine.HifConverter
 import app.hiflift.engine.OutputFormat
 import app.hiflift.engine.SdrStyle
 import app.hiflift.work.BatchConvertWorker
+import app.hiflift.work.DuplicatePolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -55,6 +56,15 @@ sealed interface BatchUiState {
     ) : BatchUiState
 }
 
+data class DuplicatePrompt(
+    val items: List<PhotoItem>,
+    val alreadyConvertedCount: Int,
+) {
+    val totalCount: Int get() = items.size
+    val newCount: Int get() = totalCount - alreadyConvertedCount
+    val isSingle: Boolean get() = totalCount == 1
+}
+
 data class MainUiState(
     val settings: AppSettings = AppSettings(),
     val photos: List<PhotoItem> = emptyList(),
@@ -66,6 +76,7 @@ data class MainUiState(
     val showSettings: Boolean = false,
     val batchState: BatchUiState = BatchUiState.Idle,
     val bannerDismissed: Boolean = false,
+    val duplicatePrompt: DuplicatePrompt? = null,
     val message: String? = null,
 ) {
     val newPhotos: List<PhotoItem>
@@ -290,18 +301,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun convertSelected() {
         val st = _state.value
         val targets = st.photos.filter { it.stableKey in st.selectedKeys }
-        enqueueBatch(targets)
+        requestConvert(targets)
     }
 
     fun convertNewPhotos() {
-        enqueueBatch(_state.value.newPhotos)
+        enqueueBatch(_state.value.newPhotos, DuplicatePolicy.SKIP)
     }
 
     fun convertSingle(item: PhotoItem) {
-        enqueueBatch(listOf(item))
+        requestConvert(listOf(item))
     }
 
-    private fun enqueueBatch(items: List<PhotoItem>) {
+    private fun requestConvert(items: List<PhotoItem>) {
+        if (items.isEmpty()) {
+            _state.update { it.copy(message = "Select at least one HIF photo") }
+            return
+        }
+        val convertedKeys = _state.value.settings.convertedKeys
+        val alreadyCount = items.count { it.stableKey in convertedKeys }
+        if (alreadyCount > 0) {
+            _state.update { it.copy(duplicatePrompt = DuplicatePrompt(items, alreadyCount)) }
+        } else {
+            enqueueBatch(items, DuplicatePolicy.KEEP_BOTH)
+        }
+    }
+
+    fun confirmDuplicatePolicy(policy: DuplicatePolicy) {
+        val prompt = _state.value.duplicatePrompt ?: return
+        _state.update { it.copy(duplicatePrompt = null) }
+        enqueueBatch(prompt.items, policy)
+    }
+
+    fun dismissDuplicatePrompt() {
+        _state.update { it.copy(duplicatePrompt = null) }
+    }
+
+    private fun enqueueBatch(items: List<PhotoItem>, policy: DuplicatePolicy) {
         if (items.isEmpty()) {
             _state.update { it.copy(message = "Select at least one HIF photo") }
             return
@@ -311,7 +346,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(showSettings = true, message = "Choose an SD card output folder first") }
             return
         }
-        BatchConvertWorker.enqueue(app, items)
+        BatchConvertWorker.enqueue(app, items, policy)
     }
 
     fun cancelBatch() {
@@ -327,6 +362,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setSkipConverted(skip: Boolean) = viewModelScope.launch { store.update { it.copy(skipAlreadyConverted = skip) } }
     fun setCopyPairedArw(copy: Boolean) = viewModelScope.launch { store.update { it.copy(copyPairedArw = copy) } }
     fun setTenBitHeic(tenBit: Boolean) = viewModelScope.launch { store.update { it.copy(tenBitHeic = tenBit) } }
+    fun setHdrBoost(enabled: Boolean) = viewModelScope.launch { store.update { it.copy(hdrBoost = enabled) } }
     fun clearConvertedHistory() = viewModelScope.launch {
         store.clearConvertedHistory()
         _state.update { it.copy(message = "Conversion history cleared") }

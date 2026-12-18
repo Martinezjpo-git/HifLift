@@ -57,6 +57,7 @@ object HdrRenderer {
         style: SdrStyle,
         orientation: Int,
         makeGainmap: Boolean,
+        hdrBoost: Boolean = false,
     ): RenderResult = withContext(Dispatchers.Default) {
         val (kind, primaries) = classify(src, nclx)
         val w = src.width; val h = src.height
@@ -140,7 +141,15 @@ object HdrRenderer {
             samples.sort(0, n)
             samples[min(n - 1, (n * 0.999f).toInt())].coerceIn(1f, nominalPeak)
         }
-        val isHdr = makeGainmap && peak > 1.05f
+        val syntheticBoost = kind == SourceKind.SDR && makeGainmap && hdrBoost
+        val boostPeak = when (style) {
+            SdrStyle.NATURAL -> 1.8f
+            SdrStyle.PUNCHY -> 2.15f
+            SdrStyle.VIVID -> 2.5f
+            SdrStyle.BRIGHT -> 2.0f
+        }
+        val effectivePeak = if (syntheticBoost) boostPeak else peak
+        val isHdr = makeGainmap && (peak > 1.05f || syntheticBoost)
 
         // ---- Tone curve LUT: HDR luminance (0..peak, sqrt-spaced) -> SDR luminance (0..1) ----
         val toneN = 8192
@@ -174,7 +183,7 @@ object HdrRenderer {
         val gain = if (isHdr) Bitmap.createBitmap(ogw, ogh, Bitmap.Config.ALPHA_8) else null
         val gStride = gain?.rowBytes ?: 0
         val gBuf = gain?.let { ByteBuffer.allocateDirect(it.rowBytes * ogh) }
-        val maxLog = if (isHdr) ColorMath.log2(peak) else 1f
+        val maxLog = if (isHdr) ColorMath.log2(effectivePeak) else 1f
 
         /** Linear destination index of source (x, y) after applying EXIF [orientation]. */
         fun destIndex(x: Int, y: Int, sw: Int, sh: Int, stride: Int): Int = when (orientation) {
@@ -231,8 +240,16 @@ object HdrRenderer {
                         }
                         if (isHdr) {
                             for (gx in 0 until gw) {
-                                val sh = sumH[gx]; val ss = sumS[gx]
-                                val ratio = if (ss > 1e-6f) (sh / ss).coerceIn(1f, peak) else 1f
+                                val ratio = if (syntheticBoost) {
+                                    // Smooth highlight-only lift: shadows/midtones stay anchored (1.0),
+                                    // bright highlights (> 0.35 linear) ramp up smoothly into HDR headroom.
+                                    val yAvg = (sumS[gx] * 0.25f).coerceIn(0f, 1f)
+                                    val t = ((yAvg - 0.35f) / 0.65f).coerceIn(0f, 1f)
+                                    1f + (boostPeak - 1f) * t * t
+                                } else {
+                                    val sh = sumH[gx]; val ss = sumS[gx]
+                                    if (ss > 1e-6f) (sh / ss).coerceIn(1f, peak) else 1f
+                                }
                                 val q = (ColorMath.log2(ratio) / maxLog * 255f).roundToInt().coerceIn(0, 255)
                                 gBuf!!.put(destIndex(gx, pair, gw, gh, gStride), q.toByte())
                             }
@@ -247,14 +264,14 @@ object HdrRenderer {
             gBuf.rewind(); gain.copyPixelsFromBuffer(gBuf)
             val gm = Gainmap(gain)
             gm.setRatioMin(1f, 1f, 1f)
-            gm.setRatioMax(peak, peak, peak)
+            gm.setRatioMax(effectivePeak, effectivePeak, effectivePeak)
             gm.setGamma(1f, 1f, 1f)
             gm.setEpsilonSdr(0f, 0f, 0f)
             gm.setEpsilonHdr(0f, 0f, 0f)
             gm.minDisplayRatioForHdrTransition = 1f
-            gm.displayRatioForFullHdr = peak
+            gm.displayRatioForFullHdr = effectivePeak
             base.gainmap = gm
         }
-        RenderResult(base, isHdr, if (isHdr) peak else 1f, kind)
+        RenderResult(base, isHdr, if (isHdr) effectivePeak else 1f, kind)
     }
 }

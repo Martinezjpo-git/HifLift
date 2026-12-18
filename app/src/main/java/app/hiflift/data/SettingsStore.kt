@@ -13,6 +13,7 @@ import app.hiflift.engine.SdrStyle
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.io.File
 
 private val Context.dataStore by preferencesDataStore(name = "hiflift_prefs")
 
@@ -31,6 +32,7 @@ data class AppSettings(
     val skipAlreadyConverted: Boolean = true,
     val copyPairedArw: Boolean = false,
     val tenBitHeic: Boolean = false,
+    val hdrBoost: Boolean = true,
     val sourceTreeUri: String? = null,
     val sourceLabel: String? = null,
     val sdOutputTreeUri: String? = null,
@@ -43,6 +45,7 @@ data class AppSettings(
         sdrStyle = sdrStyle,
         preserveMetadata = true,
         tenBitHeic = tenBitHeic,
+        hdrBoost = hdrBoost,
     )
 }
 
@@ -57,6 +60,7 @@ class SettingsStore(private val context: Context) {
         val SKIP_CONVERTED = booleanPreferencesKey("skip_converted")
         val COPY_ARW = booleanPreferencesKey("copy_arw")
         val TEN_BIT_HEIC = booleanPreferencesKey("ten_bit_heic")
+        val HDR_BOOST = booleanPreferencesKey("hdr_boost")
         val SOURCE_URI = stringPreferencesKey("source_tree_uri")
         val SOURCE_LABEL = stringPreferencesKey("source_label")
         val SD_OUT_URI = stringPreferencesKey("sd_out_tree_uri")
@@ -78,6 +82,7 @@ class SettingsStore(private val context: Context) {
             skipAlreadyConverted = p[Keys.SKIP_CONVERTED] ?: true,
             copyPairedArw = p[Keys.COPY_ARW] ?: false,
             tenBitHeic = p[Keys.TEN_BIT_HEIC] ?: false,
+            hdrBoost = p[Keys.HDR_BOOST] ?: true,
             sourceTreeUri = p[Keys.SOURCE_URI],
             sourceLabel = p[Keys.SOURCE_LABEL],
             sdOutputTreeUri = p[Keys.SD_OUT_URI],
@@ -103,6 +108,7 @@ class SettingsStore(private val context: Context) {
                 skipAlreadyConverted = p[Keys.SKIP_CONVERTED] ?: true,
                 copyPairedArw = p[Keys.COPY_ARW] ?: false,
                 tenBitHeic = p[Keys.TEN_BIT_HEIC] ?: false,
+                hdrBoost = p[Keys.HDR_BOOST] ?: true,
                 sourceTreeUri = p[Keys.SOURCE_URI],
                 sourceLabel = p[Keys.SOURCE_LABEL],
                 sdOutputTreeUri = p[Keys.SD_OUT_URI],
@@ -119,6 +125,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.SKIP_CONVERTED] = next.skipAlreadyConverted
             p[Keys.COPY_ARW] = next.copyPairedArw
             p[Keys.TEN_BIT_HEIC] = next.tenBitHeic
+            p[Keys.HDR_BOOST] = next.hdrBoost
             if (next.sourceTreeUri != null) p[Keys.SOURCE_URI] = next.sourceTreeUri else p.remove(Keys.SOURCE_URI)
             if (next.sourceLabel != null) p[Keys.SOURCE_LABEL] = next.sourceLabel else p.remove(Keys.SOURCE_LABEL)
             if (next.sdOutputTreeUri != null) p[Keys.SD_OUT_URI] = next.sdOutputTreeUri else p.remove(Keys.SD_OUT_URI)
@@ -127,14 +134,41 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    suspend fun markConverted(key: String) {
+    suspend fun markConverted(key: String, outputUri: String? = null) {
         context.dataStore.edit { p ->
             val set = (p[Keys.CONVERTED_KEYS] ?: emptySet()) + key
             p[Keys.CONVERTED_KEYS] = set
+        }
+        if (outputUri != null) {
+            saveOutputUri(key, outputUri)
         }
     }
 
     suspend fun clearConvertedHistory() {
         context.dataStore.edit { p -> p.remove(Keys.CONVERTED_KEYS) }
+        runCatching { outputMapFile().delete() }
+    }
+
+    private fun outputMapFile(): File = File(context.filesDir, "converted_outputs.tsv")
+
+    @Synchronized
+    fun getOutputUri(key: String): String? {
+        val f = outputMapFile()
+        if (!f.exists()) return null
+        return f.readLines().lastOrNull { it.startsWith("$key\t") }?.substringAfter('\t')
+    }
+
+    @Synchronized
+    private fun saveOutputUri(key: String, uri: String) {
+        val f = outputMapFile()
+        val map = LinkedHashMap<String, String>()
+        if (f.exists()) {
+            f.readLines().forEach { line ->
+                val idx = line.indexOf('\t')
+                if (idx > 0) map[line.substring(0, idx)] = line.substring(idx + 1)
+            }
+        }
+        map[key] = uri
+        f.writeText(map.entries.joinToString("\n") { "${it.key}\t${it.value}" })
     }
 }
