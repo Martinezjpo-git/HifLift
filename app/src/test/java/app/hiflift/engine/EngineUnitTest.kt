@@ -70,4 +70,14 @@ class EngineUnitTest {
         assertEquals('E'.code.toByte(), out[6])
         assertEquals('x'.code.toByte(), out[7])
     }
+
+    @Test
+    fun ratingIsReadFromXmp() {
+        fun r(s: String) = parseXmpRating(s.toByteArray())
+        assertEquals(4, r("<rdf:Description>\n  <xmp:Rating>4</xmp:Rating>\n </rdf:Description>"))
+        assertEquals(3, r("<rdf:Description xmp:Rating=\"3\"/>"))
+        assertEquals(0, r("<xmp:Rating>0</xmp:Rating>"))
+        assertEquals(null, r("<xmp:Rating>-1</xmp:Rating>"))
+        assertEquals(null, r("<x:xmpmeta/>"))
+    }
 }

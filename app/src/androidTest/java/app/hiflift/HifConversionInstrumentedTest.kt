@@ -2,14 +2,20 @@ package app.hiflift
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.ColorSpace
+import android.graphics.ImageDecoder
 import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.hiflift.engine.ConvertOptions
+import app.hiflift.engine.HardwareHeicEncoder
 import app.hiflift.engine.HdrRenderer
 import app.hiflift.engine.HifConverter
+import app.hiflift.engine.LookPlan
+import app.hiflift.engine.MaxQualityJpeg
 import app.hiflift.engine.Nclx
 import app.hiflift.engine.OutputFormat
+import app.hiflift.engine.PixelImage
 import app.hiflift.engine.SdrStyle
 import com.radzivon.bartoshyk.avif.coder.Coder
 import com.radzivon.bartoshyk.avif.coder.HeicChromaSubsampling
@@ -142,6 +148,88 @@ class HifConversionInstrumentedTest {
         val decoded = Coder().decode(out.bytes)
         assertTrue("Decoded Ultra HDR HEIC should carry a Gainmap", decoded.hasGainmap())
         decoded.recycle()
+    }
+
+    /** The phone's own decoder must find the full-colour, full-size gain map. */
+    @Test
+    fun maximumQualityOpensAsUltraHdr() = runBlocking {
+        val src = createHlg10BitBitmap(640, 480)
+        val transfer = HdrRenderer.transferFor(src, Nclx(9, 18, 9, true))
+        val image = PixelImage.copyOf(src)
+        src.recycle()
+        val jpeg = try {
+            val plan = LookPlan(transfer, SdrStyle.NATURAL, HdrRenderer.measurePeak(image, transfer), true, false)
+            MaxQualityJpeg.encode(image, transfer, plan, orientation = 6, quality = 98, colourGain = true, exifTiff = null)
+        } finally {
+            image.release()
+        }
+        val back = ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(jpeg))) { decoder, _, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        assertEquals(480, back.width)
+        assertEquals(640, back.height)
+        assertEquals(ColorSpace.get(ColorSpace.Named.DISPLAY_P3), back.colorSpace)
+        assertTrue("No gain map found", back.hasGainmap())
+        val map = back.gainmap!!.gainmapContents
+        assertEquals(480, map.width)
+        assertTrue("Gain map lost its colour: ${map.config}", map.config != Bitmap.Config.ALPHA_8)
+        back.recycle()
+    }
+
+    /** A size-matched HEIC must land near its target and still open as HDR on this phone. */
+    @Test
+    fun sizeMatchedHeicOpensAsUltraHdr() = runBlocking {
+        assumeTrue("No hardware HEVC encoder", HardwareHeicEncoder.isAvailable())
+        val src = createHlg10BitBitmap(2048, 1536)
+        val transfer = HdrRenderer.transferFor(src, Nclx(9, 18, 9, true))
+        val image = PixelImage.copyOf(src)
+        src.recycle()
+        val peaks = HdrRenderer.measurePeaks(image, transfer)
+        val plan = LookPlan(transfer, SdrStyle.NATURAL, peaks.luminance, true, false, peaks.channel)
+        val out = try { HdrRenderer.render(image, transfer, plan, 1, gainShift = 1) } finally { image.release() }
+        val options = ConvertOptions(quality = 95)
+        val heic = try {
+            val target = HifConverter.encode(out, null, options.copy(quality = 80)).size.toLong()
+            val made = HifConverter.encode(out, null, options, targetBytes = target)
+            assertTrue("${made.size} for a target of $target", made.size in (target * 7 / 10)..(target * 12 / 10))
+            made
+        } finally {
+            out.release()
+        }
+        val back = ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(heic))) { decoder, _, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        assertEquals(2048, back.width)
+        if (Build.VERSION.SDK_INT >= 36) assertTrue("No gain map found", back.hasGainmap())
+        back.recycle()
+    }
+
+    /**
+     * 0.3.0 read the rendered pixels with Bitmap.getPixels, which converts to sRGB, and then tagged them as
+     * Display-P3. Every colour came out more saturated than the preview.
+     */
+    @Test
+    fun hardwareHeicKeepsDisplayP3Colours() = runBlocking {
+        assumeTrue("No hardware HEVC encoder", HardwareHeicEncoder.isAvailable())
+        val p3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+        val red = Color.valueOf(0.75f, 0.25f, 0.22f, 1f, p3)
+        val bmp = Bitmap.createBitmap(1024, 768, Bitmap.Config.ARGB_8888, false, p3)
+        bmp.eraseColor(red.pack())
+        val image = PixelImage.copyOf(bmp)
+        val heic = try {
+            HardwareHeicEncoder.encodeHeic(image, HardwareHeicEncoder.nclxFor(p3), null, null, null, quality = 95)
+        } finally {
+            image.release()
+            bmp.recycle()
+        }
+        val back = ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(heic))) { decoder, _, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        val got = back.getColor(512, 384).convert(p3)
+        assertEquals(red.red(), got.red(), 0.02f)
+        assertEquals(red.green(), got.green(), 0.02f)
+        assertEquals(red.blue(), got.blue(), 0.02f)
+        back.recycle()
     }
 
     @Test

@@ -39,6 +39,23 @@ class ChannelSource(private val channel: FileChannel, private val onClose: () ->
     }
 }
 
+/**
+ * Reads the first [headBytes] once and serves later reads from memory. The boxes, EXIF and embedded
+ * thumbnail of a camera HIF all sit near the start, so a grid tile costs one trip to the card reader
+ * instead of a dozen.
+ */
+class HeadCachedSource(private val inner: ByteSource, headBytes: Int = 384 * 1024) : ByteSource {
+    override val size: Long get() = inner.size
+    private val head = inner.read(0, minOf(headBytes.toLong(), inner.size).toInt())
+
+    override fun read(pos: Long, len: Int): ByteArray {
+        val end = pos + len
+        return if (pos >= 0 && end <= head.size) head.copyOfRange(pos.toInt(), end.toInt()) else inner.read(pos, len)
+    }
+
+    override fun close() = inner.close()
+}
+
 /** Big-endian cursor over a byte array. */
 class BoxReader(val buf: ByteArray, var pos: Int = 0, val end: Int = buf.size) {
     fun remaining() = end - pos
@@ -473,6 +490,9 @@ class HeifFile private constructor(private val src: ByteSource, private val meta
         return itemData(id)
     }
 
+    /** Star rating set on the camera, 0 to 5. Sony bodies write it to XMP and leave the EXIF tag out. */
+    fun xmpRating(): Int? = runCatching { xmp()?.let(::parseXmpRating) }.getOrNull()
+
     private fun isTiffHeader(d: ByteArray, i: Int): Boolean = i + 4 <= d.size &&
         ((d[i] == 'I'.code.toByte() && d[i + 1] == 'I'.code.toByte() && d[i + 2] == 42.toByte() && d[i + 3] == 0.toByte()) ||
             (d[i] == 'M'.code.toByte() && d[i + 1] == 'M'.code.toByte() && d[i + 2] == 0.toByte() && d[i + 3] == 42.toByte()))
@@ -525,3 +545,9 @@ object MiniHeifWriter {
     private fun fullBox(type: String, v: Int, flags: Int, payload: ByteArray) =
         box(type, byteArrayOf(v.toByte(), (flags shr 16).toByte(), (flags shr 8).toByte(), flags.toByte()) + payload)
 }
+
+private val XMP_RATING = Regex("xmp:Rating\\s*(?:=\\s*[\"']|>)\\s*([0-5])(?:\\.\\d+)?\\s*[\"'<]")
+
+/** `xmp:Rating` as an element or an attribute. Null when absent or out of range, such as -1 for "rejected". */
+internal fun parseXmpRating(xmp: ByteArray): Int? =
+    XMP_RATING.find(String(xmp, Charsets.UTF_8))?.groupValues?.get(1)?.toInt()

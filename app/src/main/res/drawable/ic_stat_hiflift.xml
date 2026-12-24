@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status bar icon: a single-colour version of the launcher's sun and horizon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M6,14a6,6 0,0 1,12 0z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3,15.5h18v2h-18z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M6.5,19h11v1.5h-11z" />
+</vector>

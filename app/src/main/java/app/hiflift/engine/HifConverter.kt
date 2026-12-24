@@ -10,10 +10,13 @@ import com.radzivon.bartoshyk.avif.coder.HevcSpeed
 import com.radzivon.bartoshyk.avif.coder.PreferredColorConfig
 import com.radzivon.bartoshyk.avif.coder.ScaleMode
 import com.radzivon.bartoshyk.avif.coder.ScalingQuality
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import kotlin.math.pow
 
 enum class OutputFormat(
     val label: String,
@@ -27,22 +30,46 @@ enum class OutputFormat(
         shortLabel = "HDR HEIC",
         extension = "heic",
         mimeType = "image/heic",
-        description = "Smallest size with ISO gain map; native HDR on Galaxy S24 Ultra",
+        description = "HDR with the same efficient compression your camera uses. Best for everyday use.",
+    ),
+    MAX_JPEG(
+        label = "Maximum quality",
+        shortLabel = "Maximum",
+        extension = "jpg",
+        mimeType = "image/jpeg",
+        description = "A JPEG with full colour detail and full-colour HDR. About three to four times the size of the camera file.",
     ),
     ULTRA_HDR_JPEG(
         label = "Ultra HDR JPEG",
         shortLabel = "HDR JPEG",
         extension = "jpg",
         mimeType = "image/jpeg",
-        description = "Works everywhere (Instagram, WhatsApp, Windows) with HDR in Gallery",
+        description = "Opens everywhere, and shows HDR where the app supports it. Larger file.",
     ),
     SDR_HEIC(
         label = "SDR HEIC",
         shortLabel = "SDR HEIC",
         extension = "heic",
         mimeType = "image/heic",
-        description = "Compact Display-P3 HEIC without gain map",
-    ),
+        description = "Compact Display-P3 file without HDR.",
+    );
+
+    val isHeic: Boolean get() = extension == "heic"
+}
+
+/** Longest side of the converted photo. */
+enum class OutputSize(val label: String, val maxSide: Int, val description: String) {
+    FULL("Full", 0, "Every pixel from the camera"),
+    LARGE("4K", 3840, "3840 px on the long side, enough for a TV or an A4 print"),
+    SHARE("Share", 2048, "2048 px on the long side, quick to send and upload");
+
+    /** Dimensions after fitting [w] x [h] inside this size. Never enlarges. */
+    fun fit(w: Int, h: Int): Pair<Int, Int> {
+        val longest = maxOf(w, h)
+        if (maxSide == 0 || longest <= maxSide) return w to h
+        val k = maxSide.toDouble() / longest
+        return (w * k).toInt().coerceAtLeast(1) to (h * k).toInt().coerceAtLeast(1)
+    }
 }
 
 data class ConvertOptions(
@@ -52,7 +79,17 @@ data class ConvertOptions(
     val preserveMetadata: Boolean = true,
     val tenBitHeic: Boolean = false,
     val hdrBoost: Boolean = true,
-)
+    val size: OutputSize = OutputSize.FULL,
+    /** For [OutputFormat.MAX_JPEG]: store HDR per colour channel. Off stores brightness only. */
+    val colourHdr: Boolean = true,
+    /** HEIC only: choose the quality so that the file is about as large as the original. */
+    val matchSourceSize: Boolean = false,
+) {
+    /** Size to aim for, or null to use [quality] as it is. */
+    internal fun targetBytes(sourceBytes: Long, sourceArea: Long, area: Long): Long? =
+        if (!matchSourceSize || !format.isHeic || sourceArea <= 0) null
+        else (sourceBytes * (area.toDouble() / sourceArea).coerceAtMost(1.0).pow(0.86)).toLong()
+}
 
 data class HifInspection(
     val width: Int,
@@ -66,7 +103,10 @@ data class HifInspection(
     val hasThumbnail: Boolean,
 )
 
-data class ConversionOutput(
+/** What the grid needs from a file, gathered in one pass. */
+class CardRead(val inspection: HifInspection, val thumbnail: Bitmap?)
+
+class ConversionOutput(
     val bytes: ByteArray,
     val extension: String,
     val mimeType: String,
@@ -77,272 +117,269 @@ data class ConversionOutput(
     val captureTimeMillis: Long?,
 )
 
+/** Header facts shared by conversion and preview. */
+internal class SourceInfo(bytes: ByteArray) {
+    private val heif = HeifFile.open(ArraySource(bytes))
+    val nclx = heif.nclx()
+    val exif = heif.exifTiff()?.let { Exif(it) }
+    val dimensions = heif.dimensions()
+    val orientation = pixelOrientation(heif.irot(), exif)
+    val isHdr = nclx?.isHlg == true || nclx?.isPq == true
+}
+
+/** The decoder applies 'irot' itself, so EXIF orientation only counts when there is no rotation box. */
+private fun pixelOrientation(irot: Int?, exif: Exif?): Int =
+    if (irot != null && irot != 0) 1 else (exif?.orientation ?: 1)
+
 object HifConverter {
     private val coder = Coder()
 
-    suspend fun inspect(src: ByteSource): HifInspection = withContext(Dispatchers.IO) {
-        val heif = HeifFile.open(src)
+    /** Most EXIF a single JPEG segment can hold. */
+    private const val JPEG_EXIF_LIMIT = 65_520
+
+    suspend fun inspect(src: ByteSource): HifInspection = withContext(Dispatchers.IO) { inspect(HeifFile.open(src)) }
+
+    private fun inspect(heif: HeifFile): HifInspection {
         val nclx = heif.nclx()
         val dims = heif.dimensions() ?: (0 to 0)
         val exif = heif.exifTiff()?.let { Exif(it) }
-        val irot = heif.irot()
-        val orientation = if (irot != null && irot != 0) 1 else (exif?.orientation ?: 1)
-        val isHdr = nclx?.isHlg == true || nclx?.isPq == true
-        val transferLabel = when {
-            nclx?.isHlg == true -> "HLG HDR"
-            nclx?.isPq == true -> "PQ HDR"
-            else -> "SDR"
-        }
-        HifInspection(
+        return HifInspection(
             width = dims.first,
             height = dims.second,
-            isHdr = isHdr,
-            transferLabel = transferLabel,
-            orientation = orientation,
+            isHdr = nclx?.isHlg == true || nclx?.isPq == true,
+            transferLabel = when {
+                nclx?.isHlg == true -> "HLG"
+                nclx?.isPq == true -> "PQ"
+                else -> "SDR"
+            },
+            orientation = pixelOrientation(heif.irot(), exif),
             captureTimeMillis = exif?.captureTimeMillis,
             exifSummary = exif?.summary().orEmpty(),
-            rating = exif?.rating,
+            rating = heif.xmpRating() ?: exif?.rating,
             hasThumbnail = heif.bestThumbnailId() != null,
         )
     }
 
-    /** Fast grid thumbnail: uses the embedded 'thmb' item when available, falling back to sampled decode. */
-    suspend fun decodeThumbnail(src: ByteSource, maxDim: Int = 480): Bitmap? = withContext(Dispatchers.IO) {
-        runCatching {
+    /**
+     * Reads metadata and the grid thumbnail in a single pass over the file. A file without an embedded
+     * thumbnail needs a full decode, which is skipped when [embeddedOnly] is set.
+     */
+    suspend fun readCard(source: ByteSource, embeddedOnly: Boolean, maxDim: Int = 480): CardRead =
+        withContext(Dispatchers.IO) {
+            val src = HeadCachedSource(source)
             val heif = HeifFile.open(src)
-            val exif = heif.exifTiff()?.let { Exif(it) }
-            val irot = heif.irot()
-            val thumbId = heif.bestThumbnailId()
-            val rawBitmap = if (thumbId != null) {
-                val mini = HeifFile.normalizeMatrixForDecoder(heif.extractItemAsHeif(thumbId))
-                coder.decodeSampled(
-                    mini,
-                    maxDim,
-                    maxDim,
-                    PreferredColorConfig.RGBA_8888,
-                    ScaleMode.FIT,
-                    ScalingQuality.DEFAULT,
-                )
-            } else {
-                val all = HeifFile.normalizeMatrixForDecoder(src.read(0, src.size.toInt()))
-                coder.decodeSampled(
-                    all,
-                    maxDim,
-                    maxDim,
-                    PreferredColorConfig.RGBA_8888,
-                    ScaleMode.FIT,
-                    ScalingQuality.DEFAULT,
-                )
-            }
-            val orientation = if (thumbId != null) {
-                // extractItemAsHeif strips irot, so apply EXIF orientation (or irot fallback).
-                exif?.orientation ?: irotToExif(irot)
-            } else {
-                if (irot != null && irot != 0) 1 else (exif?.orientation ?: 1)
-            }
-            rotateBitmapIfNeeded(rawBitmap, orientation)
-        }.getOrNull()
+            val inspection = inspect(heif)
+            val wanted = inspection.hasThumbnail || !embeddedOnly
+            CardRead(inspection, if (wanted) runCatching { thumbnail(src, heif, maxDim) }.getOrNull() else null)
+        }
+
+    /** Fast grid thumbnail: uses the embedded 'thmb' item when available, falling back to a sampled decode. */
+    suspend fun decodeThumbnail(src: ByteSource, maxDim: Int = 480): Bitmap? = withContext(Dispatchers.IO) {
+        runCatching { thumbnail(src, HeifFile.open(src), maxDim) }.getOrNull()
     }
 
-    /** Decodes a screen-sized preview with optional HDR gain map for the full-screen viewer. */
-    suspend fun decodePreview(
-        bytes: ByteArray,
-        maxDim: Int = 2048,
-        style: SdrStyle = SdrStyle.NATURAL,
-        makeGainmap: Boolean = true,
-        hdrBoost: Boolean = true,
-    ): RenderResult = withContext(Dispatchers.Default) {
-        val heif = HeifFile.open(ArraySource(bytes))
-        val nclx = heif.nclx()
+    private fun thumbnail(src: ByteSource, heif: HeifFile, maxDim: Int): Bitmap {
         val exif = heif.exifTiff()?.let { Exif(it) }
         val irot = heif.irot()
-        val orientation = if (irot != null && irot != 0) 1 else (exif?.orientation ?: 1)
+        val thumbId = heif.bestThumbnailId()
+        val data = if (thumbId != null) heif.extractItemAsHeif(thumbId) else src.read(0, src.size.toInt())
+        val raw = coder.decodeSampled(
+            HeifFile.normalizeMatrixForDecoder(data),
+            maxDim,
+            maxDim,
+            PreferredColorConfig.RGBA_8888,
+            ScaleMode.FIT,
+            ScalingQuality.DEFAULT,
+        )
+        // extractItemAsHeif strips irot, so a thumbnail takes the EXIF orientation (or irot as a fallback).
+        val orientation = if (thumbId != null) exif?.orientation ?: irotToExif(irot) else pixelOrientation(irot, exif)
+        return rotateBitmapIfNeeded(raw, orientation)
+    }
 
-        val decoded = decodeSafe(bytes, maxDim, maxDim)
+    /** Converts one photo, keeping EXIF and capture time and, for HDR formats, writing a gain map. */
+    suspend fun convert(bytes: ByteArray, options: ConvertOptions): ConversionOutput = withContext(Dispatchers.Default) {
+        val info = SourceInfo(bytes)
+        val limit = scaledLimit(info, options.size)
+        val wantsGainmap = options.format != OutputFormat.SDR_HEIC && (info.isHdr || options.hdrBoost)
+
+        // SDR HIF with the camera's own look and no gain map: hand the decoded pixels straight to the encoder.
+        if (!info.isHdr && !wantsGainmap && options.sdrStyle == SdrStyle.NATURAL &&
+            options.format.isHeic && HardwareHeicEncoder.isAvailable(options.tenBitHeic)
+        ) {
+            encodeUntouched(bytes, info, limit, options)?.let { return@withContext it }
+        }
+
+        val decoded = decodeSafe(bytes, limit, prefer10Bit = !info.isHdr)
+        val transfer: SourceTransfer
+        val source: PixelImage
         try {
-            HdrRenderer.render(
-                src = decoded,
-                nclx = nclx,
-                style = style,
-                orientation = orientation,
-                makeGainmap = makeGainmap,
-                hdrBoost = hdrBoost,
-            )
+            transfer = HdrRenderer.transferFor(decoded, info.nclx)
+            source = PixelImage.copyOf(decoded)
         } finally {
             decoded.recycle()
         }
-    }
-
-    /** Estimates output file size in bytes by encoding a 1024px preview and scaling by pixel area. */
-    suspend fun estimateOutputSize(
-        bytes: ByteArray,
-        options: ConvertOptions,
-    ): Long = withContext(Dispatchers.Default) {
-        val heif = HeifFile.open(ArraySource(bytes))
-        val fullDims = heif.dimensions()
-        val preview = decodePreview(
-            bytes = bytes,
-            maxDim = 1024,
-            style = options.sdrStyle,
-            makeGainmap = options.format != OutputFormat.SDR_HEIC,
-            hdrBoost = options.hdrBoost,
-        )
-        try {
-            val encoded = encodeBitmap(preview.base, exifTiff = null, options = options)
-            val fullPixels = if (fullDims != null && fullDims.first > 0 && fullDims.second > 0) {
-                fullDims.first.toDouble() * fullDims.second.toDouble()
-            } else {
-                preview.base.width.toDouble() * preview.base.height.toDouble()
-            }
-            val previewPixels = (preview.base.width.toDouble() * preview.base.height.toDouble()).coerceAtLeast(1.0)
-            val areaRatio = (fullPixels / previewPixels).coerceAtLeast(1.0)
-            // Compression efficiency improves slightly at higher resolutions (~area^0.86).
-            val scaled = encoded.size.toDouble() * Math.pow(areaRatio, 0.86)
-            scaled.toLong().coerceAtLeast(encoded.size.toLong())
-        } finally {
-            preview.base.recycle()
-        }
-    }
-
-    /** Full-resolution conversion preserving EXIF, 10-bit depth, HDR gain map, and capture time. */
-    suspend fun convert(
-        bytes: ByteArray,
-        options: ConvertOptions,
-    ): ConversionOutput = withContext(Dispatchers.Default) {
-        val heif = HeifFile.open(ArraySource(bytes))
-        val nclx = heif.nclx()
-        val exifObj = heif.exifTiff()?.let { Exif(it) }
-        val irot = heif.irot()
-        val orientation = if (irot != null && irot != 0) 1 else (exifObj?.orientation ?: 1)
-        val sourceIsHdr = nclx?.isHlg == true || nclx?.isPq == true
-
-        // Zero-copy fast path for SDR HIF when Natural look + no HDR boost is selected.
-        val wantsGainmap = options.format != OutputFormat.SDR_HEIC && (sourceIsHdr || options.hdrBoost)
-        if (!sourceIsHdr && !wantsGainmap && options.sdrStyle == SdrStyle.NATURAL &&
-            options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable(options.tenBitHeic)
-        ) {
-            val decoded10 = decodeSafe(bytes, 0, 0, prefer10Bit = true)
-            val oriented = try {
-                rotateBitmapIfNeeded(decoded10, orientation)
-            } catch (t: Throwable) {
-                decoded10.recycle()
-                throw t
-            }
-            try {
-                val patchedExif = if (options.preserveMetadata) {
-                    exifObj?.patched(
-                        newOrientation = 1,
-                        width = oriented.width,
-                        height = oriented.height,
-                    )
-                } else null
-                val encoded = runCatching {
-                    HardwareHeicEncoder.encodeHeic(
-                        bitmap = oriented,
-                        exifTiff = patchedExif,
-                        quality = options.quality,
-                        tenBit = options.tenBitHeic,
-                    )
-                }.getOrElse {
-                    encodeBitmap(oriented, patchedExif, options)
-                }
-                return@withContext ConversionOutput(
-                    bytes = encoded,
-                    extension = options.format.extension,
-                    mimeType = options.format.mimeType,
-                    width = oriented.width,
-                    height = oriented.height,
-                    isHdr = false,
-                    headroom = 1f,
-                    captureTimeMillis = exifObj?.captureTimeMillis,
-                )
-            } finally {
-                oriented.recycle()
-            }
-        }
-
-        val decoded = decodeSafe(bytes, 0, 0, prefer10Bit = !sourceIsHdr)
+        ensureActive()
         val rendered = try {
-            HdrRenderer.render(
-                src = decoded,
-                nclx = nclx,
+            val peaks = HdrRenderer.measurePeaks(source, transfer)
+            val plan = LookPlan(
+                transfer = transfer,
                 style = options.sdrStyle,
-                orientation = orientation,
+                peak = peaks.luminance,
                 makeGainmap = options.format != OutputFormat.SDR_HEIC,
                 hdrBoost = options.hdrBoost,
+                channelPeak = peaks.channel,
+                brightnessMap = options.format != OutputFormat.MAX_JPEG,
             )
-        } finally {
-            decoded.recycle()
-        }
-
-        try {
-            val patchedExif = if (options.preserveMetadata) {
-                exifObj?.patched(
-                    newOrientation = 1,
-                    width = rendered.base.width,
-                    height = rendered.base.height,
+            if (options.format == OutputFormat.MAX_JPEG) {
+                val swap = Orient.swapsAxes(info.orientation)
+                val w = if (swap) source.height else source.width
+                val h = if (swap) source.width else source.height
+                val jpeg = MaxQualityJpeg.encode(
+                    source, transfer, plan, info.orientation, options.quality, options.colourHdr,
+                    patchedExif(info, options, w, h)?.let { Exif(it).fitting(JPEG_EXIF_LIMIT) },
                 )
-            } else null
-
-            // Use hardware encoder for BOTH SDR HEIC and Ultra HDR HEIC (with Gainmap!) when available.
-            val useTenBit = options.tenBitHeic && !rendered.isHdr
-            val encoded = if (options.format != OutputFormat.ULTRA_HDR_JPEG && HardwareHeicEncoder.isAvailable(useTenBit)) {
-                runCatching {
-                    HardwareHeicEncoder.encodeHeic(
-                        bitmap = rendered.base,
-                        exifTiff = patchedExif,
-                        quality = options.quality,
-                        tenBit = useTenBit,
-                    )
-                }.getOrElse {
-                    encodeBitmap(rendered.base, patchedExif, options)
-                }
-            } else {
-                encodeBitmap(rendered.base, patchedExif, options)
+                return@withContext output(jpeg, options, info, w, h, if (plan.isHdr) plan.effectivePeak else 1f)
             }
-            ConversionOutput(
-                bytes = encoded,
-                extension = options.format.extension,
-                mimeType = options.format.mimeType,
-                width = rendered.base.width,
-                height = rendered.base.height,
-                isHdr = rendered.isHdr,
-                headroom = rendered.headroom,
-                captureTimeMillis = exifObj?.captureTimeMillis,
-            )
+            HdrRenderer.render(source, transfer, plan, info.orientation, gainShift(source, options.format))
         } finally {
-            rendered.base.recycle()
+            source.release()
+        }
+        try {
+            ensureActive()
+            val exif = patchedExif(info, options, rendered.base.width, rendered.base.height)
+            output(encode(rendered, exif, options, target(bytes, info, options, rendered.base)), options, info, rendered.base.width, rendered.base.height, rendered.headroom)
+        } finally {
+            rendered.release()
         }
     }
 
-    private fun decodeSafe(bytes: ByteArray, w: Int, h: Int, prefer10Bit: Boolean = false): Bitmap {
+    /** Fast path without rendering. Returns null when the pixels or the encoder do not allow it. */
+    private suspend fun encodeUntouched(
+        bytes: ByteArray,
+        info: SourceInfo,
+        limit: Int,
+        options: ConvertOptions,
+    ): ConversionOutput? {
+        val oriented = rotateBitmapIfNeeded(decodeSafe(bytes, limit, prefer10Bit = true), info.orientation)
+        val nclx = HardwareHeicEncoder.nclxFor(oriented.colorSpace)
+        val image = try {
+            if (oriented.config == Bitmap.Config.RGBA_F16) return null
+            PixelImage.copyOf(oriented)
+        } finally {
+            oriented.recycle()
+        }
+        try {
+            val encoded = HardwareHeicEncoder.encodeHeic(
+                pixels = image,
+                nclx = nclx,
+                gain = null,
+                gainMeta = null,
+                exifTiff = patchedExif(info, options, image.width, image.height),
+                quality = options.quality,
+                tenBit = options.tenBitHeic,
+                targetBytes = target(bytes, info, options, image),
+            )
+            return output(encoded, options, info, image.width, image.height, headroom = 1f)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        } finally {
+            image.release()
+        }
+    }
+
+    private fun target(source: ByteArray, info: SourceInfo, options: ConvertOptions, out: PixelImage): Long? =
+        options.targetBytes(
+            source.size.toLong(),
+            info.dimensions?.let { it.first.toLong() * it.second } ?: 0L,
+            out.width.toLong() * out.height,
+        )
+
+    private fun output(encoded: ByteArray, o: ConvertOptions, info: SourceInfo, w: Int, h: Int, headroom: Float) =
+        ConversionOutput(
+            bytes = encoded,
+            extension = o.format.extension,
+            mimeType = o.format.mimeType,
+            width = w,
+            height = h,
+            isHdr = headroom > 1f,
+            headroom = headroom,
+            captureTimeMillis = info.exif?.captureTimeMillis,
+        )
+
+    private fun patchedExif(info: SourceInfo, options: ConvertOptions, w: Int, h: Int): ByteArray? =
+        if (options.preserveMetadata) info.exif?.patched(newOrientation = 1, width = w, height = h) else null
+
+    /** Longest side to ask the decoder for, or 0 to decode every pixel. */
+    private fun scaledLimit(info: SourceInfo, size: OutputSize): Int {
+        val longest = info.dimensions?.let { maxOf(it.first, it.second) } ?: 0
+        return if (size.maxSide in 1 until longest) size.maxSide else 0
+    }
+
+    /**
+     * Gain-map cell size as a power of two. HEIC gets a quarter-resolution map for large photos (it only
+     * holds smooth luminance ratios); JPEG keeps half resolution.
+     */
+    private fun gainShift(img: PixelImage, format: OutputFormat): Int =
+        if (format == OutputFormat.ULTRA_HDR_HEIC && maxOf(img.width, img.height) > 4096) 2 else 1
+
+    internal fun decodeSafe(bytes: ByteArray, maxSide: Int, prefer10Bit: Boolean): Bitmap {
         val patched = HeifFile.normalizeMatrixForDecoder(bytes)
         val configs = if (prefer10Bit) {
-            listOf(
-                PreferredColorConfig.RGBA_1010102,
-                PreferredColorConfig.RGBA_F16,
-                PreferredColorConfig.DEFAULT,
-            )
+            listOf(PreferredColorConfig.RGBA_1010102, PreferredColorConfig.RGBA_F16, PreferredColorConfig.DEFAULT)
         } else {
-            listOf(
-                PreferredColorConfig.RGBA_F16,
-                PreferredColorConfig.RGBA_1010102,
-                PreferredColorConfig.DEFAULT,
-            )
+            listOf(PreferredColorConfig.RGBA_F16, PreferredColorConfig.RGBA_1010102, PreferredColorConfig.DEFAULT)
         }
         var lastError: Throwable? = null
         for (cfg in configs) {
             try {
-                return if (w > 0 && h > 0) {
-                    coder.decodeSampled(patched, w, h, cfg, ScaleMode.FIT, ScalingQuality.DEFAULT)
+                return if (maxSide > 0) {
+                    coder.decodeSampled(patched, maxSide, maxSide, cfg, ScaleMode.FIT, ScalingQuality.DEFAULT)
                 } else {
                     coder.decode(patched, cfg)
                 }
+            } catch (e: OutOfMemoryError) {
+                throw e
             } catch (t: Throwable) {
                 lastError = t
             }
         }
-        throw IllegalStateException("Failed to decode HIF image", lastError)
+        throw IllegalStateException("This file could not be decoded: ${lastError?.message ?: "unknown format"}", lastError)
+    }
+
+    /** Encodes in hardware when possible, and otherwise with the bundled software encoder. */
+    internal suspend fun encode(
+        rendered: RenderedPixels,
+        exifTiff: ByteArray?,
+        options: ConvertOptions,
+        targetBytes: Long? = null,
+    ): ByteArray {
+        val tenBit = options.tenBitHeic && !rendered.isHdr
+        if (options.format.isHeic && HardwareHeicEncoder.isAvailable(tenBit)) {
+            try {
+                return HardwareHeicEncoder.encodeHeic(
+                    pixels = rendered.base,
+                    nclx = HardwareHeicEncoder.nclxFor(ColorMath.DISPLAY_P3),
+                    gain = rendered.gain,
+                    gainMeta = rendered.gainMeta,
+                    exifTiff = exifTiff,
+                    quality = options.quality,
+                    tenBit = tenBit,
+                    targetBytes = targetBytes,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Fall through to software.
+            }
+        }
+        val bitmap = rendered.toBitmap()
+        try {
+            return encodeBitmap(bitmap, exifTiff, options)
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     private fun encodeBitmap(
@@ -370,16 +407,14 @@ object HifConverter {
                     coder.encodeHeic(bitmap, exif = exifBuf, options = encOpts.copy(ignoreGainmapErrors = true))
                 }
             }
+            OutputFormat.MAX_JPEG -> error("Written by MaxQualityJpeg")
             OutputFormat.ULTRA_HDR_JPEG -> {
                 val out = ByteArrayOutputStream()
                 // On Android 14+, Bitmap.compress(JPEG) writes Ultra HDR (base + gainmap + MPF + XMP).
                 check(bitmap.compress(Bitmap.CompressFormat.JPEG, q, out)) { "JPEG compression failed" }
                 val jpeg = out.toByteArray()
-                if (exifTiff != null && exifTiff.size <= 65520) {
-                    injectExifIntoJpeg(jpeg, exifTiff)
-                } else {
-                    jpeg
-                }
+                val exif = exifTiff?.let { Exif(it).fitting(JPEG_EXIF_LIMIT) }
+                if (exif != null) injectExifIntoJpeg(jpeg, exif) else jpeg
             }
         }
     }

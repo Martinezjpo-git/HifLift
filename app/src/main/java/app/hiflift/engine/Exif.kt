@@ -9,6 +9,11 @@ import java.util.TimeZone
  * Orientation / pixel dimensions in place, so nothing (GPS, lens, maker notes) is lost.
  */
 class Exif(val tiff: ByteArray) {
+    private companion object {
+        const val MAKER_NOTE = 0x927C
+        val SUB_IFDS = setOf(0x8769, 0x8825) // EXIF and GPS directories
+    }
+
     private val le = tiff.size >= 2 && tiff[0] == 'I'.code.toByte()
 
     class Entry(val tag: Int, val type: Int, val count: Long, val valueOffset: Int /* absolute pos of value or of 4-byte field */)
@@ -99,6 +104,45 @@ class Exif(val tiff: ByteArray) {
         }
         if (parts.isNotEmpty()) add(parts.joinToString("  ·  "))
     }.joinToString("\n")
+
+    /**
+     * This EXIF block if it is at most [limit] bytes, otherwise a copy without the parts that take the most
+     * room and matter least outside the camera: maker notes and the embedded thumbnail. Null if even that
+     * does not fit.
+     */
+    fun fitting(limit: Int): ByteArray? = if (tiff.size <= limit) tiff else rebuilt().takeIf { it.size <= limit }
+
+    private fun rebuilt(): ByteArray {
+        val out = Exif(ByteArray(tiff.size + 16).also { tiff.copyInto(it, 0, 0, 4) })
+        var end = 8
+        // Writes one directory and what it points to. Returns where it starts.
+        fun copyIfd(entries: List<Entry>): Int {
+            val kept = entries.filter { it.tag != MAKER_NOTE && it.valueOffset >= 0 && it.valueOffset + byteSize(it) <= tiff.size }
+            val start = end
+            out.put16(start, kept.size)
+            end = start + 2 + kept.size * 12 + 4
+            kept.forEachIndexed { i, e ->
+                val at = start + 2 + i * 12
+                out.put16(at, e.tag); out.put16(at + 2, e.type); out.put32(at + 4, e.count)
+                val size = byteSize(e).toInt()
+                if (e.tag in SUB_IFDS) {
+                    out.put32(at + 8, copyIfd(readIfd(u32(e.valueOffset).toInt())).toLong())
+                } else if (size <= 4) {
+                    tiff.copyInto(out.tiff, at + 8, e.valueOffset, e.valueOffset + size)
+                } else {
+                    end += end and 1
+                    out.put32(at + 8, end.toLong())
+                    tiff.copyInto(out.tiff, end, e.valueOffset, e.valueOffset + size)
+                    end += size
+                }
+            }
+            return start
+        }
+        out.put32(4, copyIfd(ifd0).toLong())
+        return out.tiff.copyOf(end)
+    }
+
+    private fun byteSize(e: Entry): Long = typeSize.getOrElse(e.type) { 1 } * e.count
 
     /** Returns a patched copy: orientation reset (pixels already rotated) and new dimensions. */
     fun patched(newOrientation: Int?, width: Int?, height: Int?): ByteArray {

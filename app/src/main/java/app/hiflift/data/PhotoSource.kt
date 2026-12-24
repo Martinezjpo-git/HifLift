@@ -8,13 +8,19 @@ import androidx.documentfile.provider.DocumentFile
 import app.hiflift.engine.ArraySource
 import app.hiflift.engine.ByteSource
 import app.hiflift.engine.ChannelSource
+import app.hiflift.engine.HifInspection
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.FileInputStream
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
+/** A HIF on the card, as the folder listing describes it. */
 data class PhotoItem(
     val uri: Uri,
     val name: String,
@@ -23,28 +29,34 @@ data class PhotoItem(
     val folderPath: String = "",
     val pairedArwUri: Uri? = null,
     val pairedArwName: String? = null,
-    // Populated asynchronously when inspected
-    val isHdr: Boolean? = null,
-    val transferLabel: String? = null,
-    val captureTimeMillis: Long? = null,
-    val width: Int = 0,
-    val height: Int = 0,
-    val exifSummary: String = "",
-    val rating: Int? = null,
 ) {
-    /** Stable key across SD card re-inserts (available immediately on directory scan). */
-    val stableKey: String get() = "$name|$sizeBytes|$lastModified"
+    /** Stable across card re-inserts and available straight from the folder listing. */
+    val stableKey: String = "$name|$sizeBytes|$lastModified"
 
     val stem: String get() = name.substringBeforeLast('.', name)
+}
 
-    val effectiveTimeMillis: Long get() = captureTimeMillis ?: lastModified
-
-    val dateBucket: String
-        get() = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(effectiveTimeMillis))
+/** What the file's own header says. Read in the background and cached on disk. */
+data class PhotoMeta(
+    val isHdr: Boolean,
+    val transferLabel: String,
+    val captureTimeMillis: Long?,
+    val width: Int,
+    val height: Int,
+    val exifSummary: String,
+    val rating: Int?,
+) {
+    companion object {
+        fun of(i: HifInspection) =
+            PhotoMeta(i.isHdr, i.transferLabel, i.captureTimeMillis, i.width, i.height, i.exifSummary, i.rating)
+    }
 }
 
 object SourceScanner {
     private val supportedExtensions = setOf("hif", "heif")
+
+    /** Card folders that never hold photos. */
+    private val skippedFolders = setOf("ANDROID", "LOST.DIR", "PRIVATE", "AVF_INFO", "MISC", "M4ROOT", "THMBNL")
 
     fun openByteSource(context: Context, uri: Uri): ByteSource {
         val pfd = context.contentResolver.openFileDescriptor(uri, "r")
@@ -64,35 +76,75 @@ object SourceScanner {
                 runCatching { pfd.close() }
             }
         }
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: throw IllegalStateException("Cannot open $uri")
-        return ArraySource(bytes)
+        return ArraySource(readAllBytes(context, uri))
     }
 
-    fun readAllBytes(context: Context, uri: Uri): ByteArray =
-        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+    fun readAllBytes(context: Context, uri: Uri): ByteArray {
+        // Knowing the length up front avoids growing and copying a 10 MB buffer several times.
+        val sized = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                val n = pfd.statSize
+                if (n in 1..(Int.MAX_VALUE - 16L)) readExactly(FileInputStream(pfd.fileDescriptor), n.toInt()) else null
+            }
+        }.getOrNull()
+        return sized ?: context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw IllegalStateException("Cannot read $uri")
+    }
+
+    private fun readExactly(input: FileInputStream, size: Int): ByteArray? {
+        val out = ByteArray(size)
+        var at = 0
+        while (at < size) {
+            val n = input.read(out, at, minOf(1 shl 20, size - at))
+            if (n < 0) return null
+            at += n
+        }
+        return out
+    }
+
+    private class Entry(val id: String, val name: String, val isDir: Boolean, val size: Long, val modified: Long) {
+        val extension: String get() = name.substringAfterLast('.', "").lowercase(Locale.US)
+        val stem: String get() = name.substringBeforeLast('.').uppercase(Locale.US)
+    }
 
     /**
-     * Scans a SAF tree URI (USB SD card reader or local folder) recursively using DocumentsContract
-     * queries directly (much faster than DocumentFile.listFiles() on large Sony DCIM cards).
+     * Lists every HIF below [treeUri]. Sibling folders are queried in parallel, and [onFound] receives the
+     * running total as each folder completes.
      */
-    suspend fun scanTree(context: Context, treeUri: Uri): List<PhotoItem> = withContext(Dispatchers.IO) {
-        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-        val result = ArrayList<PhotoItem>()
-        scanDir(context, treeUri, rootDocId, "", result)
-        result.sortByDescending { it.lastModified }
-        result
-    }
+    suspend fun scanTree(context: Context, treeUri: Uri, onFound: (Int) -> Unit = {}): List<PhotoItem> =
+        withContext(Dispatchers.IO) {
+            val found = Collections.synchronizedList(ArrayList<PhotoItem>())
+            val total = AtomicInteger(0)
+            val gate = Semaphore(4)
+            coroutineScope {
+                fun scan(docId: String, relPath: String) {
+                    launch {
+                        val entries = gate.withPermit {
+                            try {
+                                listChildren(context, treeUri, docId)
+                            } catch (e: Exception) {
+                                // One unreadable subfolder should not hide the rest of the card.
+                                if (relPath.isEmpty()) throw e else emptyList()
+                            }
+                        }
+                        val photos = photosIn(entries, treeUri, relPath)
+                        if (photos.isNotEmpty()) {
+                            found.addAll(photos)
+                            onFound(total.addAndGet(photos.size))
+                        }
+                        for (e in entries) {
+                            if (e.isDir && e.name.uppercase(Locale.US) !in skippedFolders) {
+                                scan(e.id, if (relPath.isEmpty()) e.name else "$relPath/${e.name}")
+                            }
+                        }
+                    }
+                }
+                scan(DocumentsContract.getTreeDocumentId(treeUri), "")
+            }
+            ArrayList(found)
+        }
 
-    private fun scanDir(
-        context: Context,
-        treeUri: Uri,
-        docId: String,
-        relPath: String,
-        out: MutableList<PhotoItem>,
-    ) {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+    private fun listChildren(context: Context, treeUri: Uri, docId: String): List<Entry> {
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -100,88 +152,63 @@ object SourceScanner {
             DocumentsContract.Document.COLUMN_SIZE,
             DocumentsContract.Document.COLUMN_LAST_MODIFIED,
         )
-        data class RawEntry(val id: String, val name: String, val mime: String, val size: Long, val mod: Long)
-        val entries = ArrayList<RawEntry>()
-
-        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
-            val iId = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val iName = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val iMime = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            val iSize = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
-            val iMod = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        val out = ArrayList<Entry>()
+        val cursor = context.contentResolver.query(uri, projection, null, null, null)
+            ?: throw IllegalStateException("card not connected")
+        cursor.use { c ->
             while (c.moveToNext()) {
-                val name = c.getString(iName) ?: continue
+                val name = c.getString(1) ?: continue
                 if (name.startsWith(".")) continue
-                entries += RawEntry(
-                    id = c.getString(iId),
+                out += Entry(
+                    id = c.getString(0),
                     name = name,
-                    mime = c.getString(iMime) ?: "",
-                    size = if (c.isNull(iSize)) 0L else c.getLong(iSize),
-                    mod = if (c.isNull(iMod)) 0L else c.getLong(iMod),
+                    isDir = c.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR,
+                    size = if (c.isNull(3)) 0L else c.getLong(3),
+                    modified = if (c.isNull(4)) 0L else c.getLong(4),
                 )
             }
         }
+        return out
+    }
 
-        // Index .ARW files in this folder by uppercase stem to pair with HIFs.
-        val arwByStem = HashMap<String, RawEntry>()
-        for (e in entries) {
-            if (e.mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
-            val ext = e.name.substringAfterLast('.', "").lowercase(Locale.US)
-            if (ext == "arw") {
-                arwByStem[e.name.substringBeforeLast('.').uppercase(Locale.US)] = e
-            }
+    private fun photosIn(entries: List<Entry>, treeUri: Uri, relPath: String): List<PhotoItem> {
+        val raw = entries.filter { !it.isDir && it.extension == "arw" }.associateBy { it.stem }
+        return entries.filter { !it.isDir && it.extension in supportedExtensions }.map { e ->
+            val arw = raw[e.stem]
+            PhotoItem(
+                uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, e.id),
+                name = e.name,
+                sizeBytes = e.size,
+                lastModified = e.modified,
+                folderPath = relPath,
+                pairedArwUri = arw?.let { DocumentsContract.buildDocumentUriUsingTree(treeUri, it.id) },
+                pairedArwName = arw?.name,
+            )
         }
+    }
 
-        for (e in entries) {
-            if (e.mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                // Skip Android system / trash folders
-                if (e.name.equals("Android", true) || e.name.equals("LOST.DIR", true) || e.name.equals("PRIVATE", true)) continue
-                val sub = if (relPath.isEmpty()) e.name else "$relPath/${e.name}"
-                scanDir(context, treeUri, e.id, sub, out)
-            } else {
-                val ext = e.name.substringAfterLast('.', "").lowercase(Locale.US)
-                if (ext in supportedExtensions) {
-                    val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, e.id)
-                    val stem = e.name.substringBeforeLast('.').uppercase(Locale.US)
-                    val arw = arwByStem[stem]
-                    out += PhotoItem(
-                        uri = uri,
-                        name = e.name,
-                        sizeBytes = e.size,
-                        lastModified = e.mod,
-                        folderPath = relPath,
-                        pairedArwUri = arw?.let { DocumentsContract.buildDocumentUriUsingTree(treeUri, it.id) },
-                        pairedArwName = arw?.name,
-                    )
+    /** Creates a PhotoItem for a file opened through Share or Open with. */
+    fun fromSingleUri(context: Context, uri: Uri): PhotoItem? {
+        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "image.hif"
+        var size = 0L
+        var modified = 0L
+        runCatching {
+            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    fun col(n: String) = c.getColumnIndex(n).takeIf { it >= 0 && !c.isNull(it) }
+                    col(OpenableColumns.DISPLAY_NAME)?.let { name = c.getString(it) }
+                    col(OpenableColumns.SIZE)?.let { size = c.getLong(it) }
+                    col(DocumentsContract.Document.COLUMN_LAST_MODIFIED)?.let { modified = c.getLong(it) }
                 }
             }
         }
-    }
-
-    /** Creates a PhotoItem for a single content URI opened via Share / Open With. */
-    fun fromSingleUri(context: Context, uri: Uri): PhotoItem? {
-        var name = "image.hif"
-        var size = 0L
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                val iName = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val iSize = c.getColumnIndex(OpenableColumns.SIZE)
-                if (iName >= 0 && !c.isNull(iName)) name = c.getString(iName)
-                if (iSize >= 0 && !c.isNull(iSize)) size = c.getLong(iSize)
-            }
-        }
-        return PhotoItem(
-            uri = uri,
-            name = name,
-            sizeBytes = size,
-            lastModified = System.currentTimeMillis(),
-        )
+        return PhotoItem(uri = uri, name = name, sizeBytes = size, lastModified = modified)
     }
 
     fun treeLabel(context: Context, treeUri: Uri): String {
-        val doc = DocumentFile.fromTreeUri(context, treeUri)
-        val name = doc?.name
+        val name = DocumentFile.fromTreeUri(context, treeUri)?.name
         if (!name.isNullOrBlank()) return name
-        return treeUri.lastPathSegment?.substringAfterLast(':') ?: "Selected folder"
+        return treeUri.lastPathSegment?.substringAfterLast(':')?.ifBlank { null } ?: "Selected folder"
     }
 }

@@ -11,8 +11,8 @@ android {
         applicationId = "app.hiflift"
         minSdk = 34
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.3.0"
+        versionCode = 9
+        versionName = "0.6.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -21,7 +21,10 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Compose is several times slower in a debug build. This is the one to install and use.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             // Sideload-friendly: sign release with the debug key until a real keystore exists.
             signingConfig = signingConfigs.getByName("debug")
         }
@@ -30,6 +33,11 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    testOptions {
+        // android.* calls in unit tests return defaults instead of throwing.
+        unitTests.isReturnDefaultValues = true
     }
 
     buildFeatures {
@@ -49,7 +57,6 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("androidx.datastore:datastore-preferences:1.1.3")
     implementation("androidx.documentfile:documentfile:1.0.1")
-    implementation("androidx.exifinterface:exifinterface:1.4.0")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
